@@ -1,6 +1,6 @@
 [package]
 name = "ember"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.78"
 description = "Keep your LLM prompt cache warm — and your token bill predictable."
@@ -61,3 +61,17 @@ tokio-test = "0.4"
 lto = true
 codegen-units = 1
 strip = true
+
+[workspace.metadata.dist]
+cargo-dist-version = "0.22.1"
+ci = "github"
+installers = ["shell", "homebrew"]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+tap = "ember/homebrew-tap"
+pr-run-mode = "plan"
