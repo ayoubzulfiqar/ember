@@ -1,0 +1,6 @@
+[agent]
+name = "hermes"
+binary = "hermes"
+detect_paths = ["~/.hermes/"]
+mode = "wrap"
+notes = "Or invoke directly: hermes chat --base-url http://127.0.0.1:8080/v1 --pass-session-id"

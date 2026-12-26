@@ -1,0 +1,6 @@
+[agent]
+name = "cursor"
+binary = "cursor"
+detect_paths = ["~/.cursor/"]
+mode = "manual"
+notes = "Override OpenAI Base URL to http://127.0.0.1:8080/v1 in Cursor Settings"

@@ -1,0 +1,13 @@
+[agent]
+name = "claude-code"
+binary = "claude"
+detect_paths = ["~/.claude/"]
+
+[config]
+scope = "project"
+path = ".claude/settings.local.json"
+format = "json"
+
+[config.entries]
+"env.ANTHROPIC_BASE_URL" = "${PROXY_URL}"
+"env.ANTHROPIC_CUSTOM_HEADERS" = "X-Ember-Project: ${PROJECT_PATH}\nX-Ember-Agent: claude-code\nX-Ember-Session: ${SESSION_ID}"

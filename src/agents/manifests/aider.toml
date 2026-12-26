@@ -1,0 +1,5 @@
+[agent]
+name = "aider"
+binary = "aider"
+detect_paths = []
+mode = "wrap"

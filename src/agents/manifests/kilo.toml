@@ -1,0 +1,6 @@
+[agent]
+name = "kilo"
+binary = "kilo"
+detect_paths = ["~/.kilo/", "~/.config/kilo/"]
+mode = "manual"
+notes = "Add a custom OpenAI-compatible provider block pointing baseURL to http://127.0.0.1:8080/v1 in kilo.jsonc"

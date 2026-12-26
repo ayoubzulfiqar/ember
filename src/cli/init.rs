@@ -91,6 +91,37 @@ pub fn run(project: &Path, yes: bool, dry_run: bool, no_agents: bool) -> Result<
                 }
             }
         }
+        // Apply any user-registered manifests in ~/.ember/agents.d/*.toml
+        let udir = crate::agents::manifest::user_manifests_dir();
+        if udir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&udir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("toml") {
+                        if let Ok(m) = crate::agents::manifest::load_manifest_file(&p) {
+                            if m.config.is_some() {
+                                if let Ok(rep) = crate::agents::manifest::apply_manifest(
+                                    &m,
+                                    &abs_project,
+                                    "http://127.0.0.1:8080",
+                                    "default",
+                                    dry_run,
+                                ) {
+                                    if let Some(rp) = &rep.path {
+                                        println!(
+                                            "  → {} ({}): {}",
+                                            rep.agent,
+                                            rep.action,
+                                            rp.display()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if !dry_run {

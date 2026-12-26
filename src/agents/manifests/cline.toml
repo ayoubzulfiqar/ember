@@ -1,0 +1,6 @@
+[agent]
+name = "cline"
+binary = "cline"
+detect_paths = ["~/.cline/"]
+mode = "manual"
+notes = "Set OpenAI-compatible Base URL to http://127.0.0.1:8080/v1 in Cline settings"

@@ -1,0 +1,6 @@
+[agent]
+name = "continue"
+binary = "continue"
+detect_paths = ["~/.continue/"]
+mode = "manual"
+notes = "Set apiBase to http://127.0.0.1:8080/v1 in ~/.continue/config.json"

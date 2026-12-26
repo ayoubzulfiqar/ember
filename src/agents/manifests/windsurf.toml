@@ -1,0 +1,6 @@
+[agent]
+name = "windsurf"
+binary = "windsurf"
+detect_paths = ["~/.windsurf/"]
+mode = "manual"
+notes = "Point custom provider base URL to http://127.0.0.1:8080/v1 in Windsurf settings"
