@@ -1,11 +1,41 @@
+use crate::cli::validation::{self, ConsoleTotals};
 use crate::config::Config;
 use crate::report;
 use crate::session::key::project_hash;
-use crate::session::store::SqliteStore;
+use crate::session::store::{ProviderTotals, SqliteStore};
 use crate::util::{canonicalize_project_path, now_unix_ms, parse_duration};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::Path;
+
+pub fn compare(provider: &str, from_console_file: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(from_console_file).with_context(|| {
+        format!(
+            "failed to read console export {}",
+            from_console_file.display()
+        )
+    })?;
+    let console: ConsoleTotals =
+        serde_json::from_str(&raw).context("console export JSON parse error")?;
+
+    let cfg = Config::load(None)?;
+    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
+    let since_24h = now_unix_ms().saturating_sub(24 * 3600 * 1000);
+    let ember_totals = store
+        .query_provider_totals(since_24h, Some(provider))?
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ProviderTotals {
+            provider: provider.to_string(),
+            ..Default::default()
+        });
+
+    let cmp = validation::compare_totals(provider, ember_totals, console);
+    let saved = validation::save_cross_check(provider, &cmp)?;
+    print!("{}", validation::format_comparison(&cmp));
+    println!("Saved to: {}", saved.display());
+    Ok(())
+}
 
 pub fn attribution(project: &Path, since: &str, group_by: &str, format: &str) -> Result<()> {
     let cfg = Config::load(None)?;

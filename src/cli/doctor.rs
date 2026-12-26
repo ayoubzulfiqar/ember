@@ -141,6 +141,7 @@ pub async fn run(
     config_path: Option<&Path>,
     json_output: bool,
     fix: bool,
+    costs: bool,
 ) -> Result<()> {
     let abs_project = canonicalize_project_path(project);
     let cfg_path = config_path
@@ -343,6 +344,32 @@ pub async fn run(
                 "  Warnings: {} turns with session_derived_from=body (fragile path)",
                 summary.fragile_derivation_turns
             );
+        }
+
+        if costs {
+            println!("\nCost accuracy (last 24h):");
+            let since_24h = now_unix_ms().saturating_sub(24 * 3600 * 1000);
+            let totals = store.query_provider_totals(since_24h, None)?;
+            for (prov, console_url) in [
+                ("anthropic", "https://console.anthropic.com/usage"),
+                ("gemini", "https://aistudio.google.com/usage"),
+                ("openai", "https://platform.openai.com/usage"),
+            ] {
+                let row = totals.iter().find(|t| t.provider == prov);
+                let total_usd = row.map(|r| r.total_usd).unwrap_or(0.0);
+                println!("  {prov}:");
+                if total_usd == 0.0 && row.is_none() {
+                    println!("    Ember total: $0.00 (no traffic)");
+                } else {
+                    println!("    Ember total: ${total_usd:.2}");
+                    println!("    Verify against: {console_url}");
+                    println!("    → ember validation run cost-cross-check --provider {prov}");
+                }
+                if let Some(ts) = crate::cli::validation::latest_cross_check_ts(prov) {
+                    let age = now_unix_ms().saturating_sub(ts).max(0) as u64;
+                    println!("    Last verified: {} ago", fmt_uptime(age));
+                }
+            }
         }
     }
 

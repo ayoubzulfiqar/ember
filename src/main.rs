@@ -71,6 +71,28 @@ enum Commands {
         json: bool,
         #[arg(long)]
         fix: bool,
+        #[arg(long)]
+        costs: bool,
+    },
+    /// Universal wrapper: set proxy/ember env vars and exec any agent command
+    Wrap {
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Register an agent manifest in ~/.ember/agents.d/
+    Agent {
+        #[command(subcommand)]
+        action: AgentSingularAction,
+    },
+    /// Guided validation scenarios and cost cross-checks
+    Validation {
+        #[command(subcommand)]
+        action: ValidationAction,
+    },
+    /// Snapshot and compare spend to measure routing savings
+    Savings {
+        #[command(subcommand)]
+        action: SavingsAction,
     },
     /// Manage user-level daemon service (systemd / launchd)
     Daemon {
@@ -147,6 +169,80 @@ enum SessionsAction {
 }
 
 #[derive(Subcommand)]
+enum AgentSingularAction {
+    Register {
+        name: Option<String>,
+        #[arg(long)]
+        from_template: Option<String>,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ValidationAction {
+    List,
+    Discover,
+    Run {
+        scenario: String,
+        #[arg(long)]
+        auto: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        warm_model: Option<String>,
+        #[arg(long)]
+        cold_tier_model: Option<String>,
+        #[arg(long)]
+        duration: Option<u32>,
+        #[arg(long)]
+        scenario_file: Option<PathBuf>,
+    },
+    Report {
+        run_id: String,
+    },
+    Export {
+        run_id: String,
+        #[arg(long, default_value = "md")]
+        format: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SavingsAction {
+    Snapshot {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long, default_value = "1h")]
+        since: String,
+        #[arg(long)]
+        auto: bool,
+    },
+    Report {
+        #[arg(long)]
+        baseline: Option<String>,
+        #[arg(long)]
+        current: Option<String>,
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long, default_value = "1h")]
+        since: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CostsAction {
     Attribution {
         #[arg(long, default_value = ".")]
@@ -157,6 +253,12 @@ enum CostsAction {
         group_by: String,
         #[arg(long, default_value = "table")]
         format: String,
+    },
+    Compare {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        from_console_file: PathBuf,
     },
 }
 
@@ -185,6 +287,7 @@ enum AgentsAction {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
+    Discover,
     Enable {
         name: String,
         #[arg(long, default_value = ".")]
@@ -269,7 +372,75 @@ async fn main() -> Result<()> {
             config,
             json,
             fix,
-        } => cli::doctor::run(&project, config.as_deref(), json, fix).await,
+            costs,
+        } => cli::doctor::run(&project, config.as_deref(), json, fix, costs).await,
+        Commands::Wrap { command } => cli::wrap::run(&command),
+        Commands::Agent { action } => match action {
+            AgentSingularAction::Register {
+                name,
+                from_template,
+                project,
+            } => cli::agents::register(name.as_deref(), from_template.as_deref(), &project),
+        },
+        Commands::Validation { action } => match action {
+            ValidationAction::List => cli::validation::list(),
+            ValidationAction::Discover => cli::validation::discover(),
+            ValidationAction::Run {
+                scenario,
+                auto,
+                dry_run,
+                provider,
+                agent,
+                model,
+                warm_model,
+                cold_tier_model,
+                duration,
+                scenario_file,
+            } => {
+                cli::validation::run(
+                    &scenario,
+                    cli::validation::RunOptions {
+                        auto,
+                        dry_run,
+                        provider: provider.as_deref(),
+                        agent: agent.as_deref(),
+                        model: model.as_deref(),
+                        warm_model: warm_model.as_deref(),
+                        cold_tier_model: cold_tier_model.as_deref(),
+                        duration_mins: duration,
+                        scenario_file: scenario_file.as_deref(),
+                    },
+                )
+                .await
+            }
+            ValidationAction::Report { run_id } => cli::validation::report(&run_id),
+            ValidationAction::Export { run_id, format } => {
+                cli::validation::export(&run_id, &format)
+            }
+        },
+        Commands::Savings { action } => match action {
+            SavingsAction::Snapshot {
+                name,
+                project,
+                since,
+                auto,
+            } => cli::savings::snapshot_cmd(name.as_deref(), project.as_deref(), &since, auto),
+            SavingsAction::Report {
+                baseline,
+                current,
+                latest,
+                project,
+                since,
+                json,
+            } => cli::savings::report_cmd(
+                baseline.as_deref(),
+                current.as_deref(),
+                latest,
+                project.as_deref(),
+                &since,
+                json,
+            ),
+        },
         Commands::Daemon { action } => {
             let act = match action {
                 DaemonAction::Install => "install",
@@ -296,6 +467,10 @@ async fn main() -> Result<()> {
                 group_by,
                 format,
             } => cli::costs::attribution(&project, &since, &group_by, &format),
+            CostsAction::Compare {
+                provider,
+                from_console_file,
+            } => cli::costs::compare(&provider, &from_console_file),
         },
         Commands::Pricing { action } => match action {
             PricingAction::Show { config } => cli::pricing::show(config.as_deref()),
@@ -308,6 +483,7 @@ async fn main() -> Result<()> {
         },
         Commands::Agents { action } => match action {
             AgentsAction::List { project } => cli::agents::list(&project),
+            AgentsAction::Discover => cli::agents::discover(),
             AgentsAction::Enable { name, project } => cli::agents::enable(&name, &project),
             AgentsAction::Disable { name, project } => cli::agents::disable(&name, &project),
         },
