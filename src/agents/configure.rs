@@ -57,10 +57,14 @@ pub fn configure_agent(
                 .as_object_mut()
                 .context("settings JSON 'env' must be an object")?;
             env_obj.insert("ANTHROPIC_BASE_URL".into(), json!(proxy_url));
+            let session_line = match std::env::var("CLAUDE_SESSION_ID") {
+                Ok(sid) if !sid.trim().is_empty() => format!("\nX-Ember-Session: {sid}"),
+                _ => "\nX-Ember-Session: ${CLAUDE_SESSION_ID}".to_string(),
+            };
             env_obj.insert(
                 "ANTHROPIC_CUSTOM_HEADERS".into(),
                 json!(format!(
-                    "X-Ember-Project: {abs_str}\nX-Ember-Agent: claude-code"
+                    "X-Ember-Project: {abs_str}\nX-Ember-Agent: claude-code{session_line}"
                 )),
             );
             let rendered = serde_json::to_string_pretty(&root)?;
@@ -68,7 +72,33 @@ pub fn configure_agent(
         }
         "codex-cli" => {
             let target = abs_project.join(".codex").join("config.toml");
-            let mut table = read_toml_or_empty(&target)?;
+            let write_sibling = |dry: bool| -> Result<ConfigReport> {
+                let sibling = abs_project.join(".codex").join(".ember.toml");
+                let mut ember_tbl = toml::map::Map::new();
+                ember_tbl.insert("base_url".into(), toml::Value::String(proxy_url.into()));
+                let mut ht = toml::map::Map::new();
+                ht.insert(
+                    "X-Ember-Project".into(),
+                    toml::Value::String(abs_str.to_string()),
+                );
+                ht.insert(
+                    "X-Ember-Agent".into(),
+                    toml::Value::String("codex-cli".into()),
+                );
+                ember_tbl.insert("headers".into(), toml::Value::Table(ht));
+                let rendered = format!(
+                    "# managed by ember\n{}",
+                    toml::to_string_pretty(&ember_tbl)?
+                );
+                let mut report = write_with_backup(agent_name, &sibling, &rendered, dry)?;
+                report.reason = "Codex CLI config schema unrecognized. Wrote .ember.toml — add 'include = [\".ember.toml\"]' to .codex/config.toml manually.".into();
+                Ok(report)
+            };
+
+            let mut table = match read_toml_or_empty(&target) {
+                Ok(t) => t,
+                Err(_) => return write_sibling(dry_run),
+            };
             table.insert("base_url".into(), toml::Value::String(proxy_url.into()));
             let headers = table
                 .entry("headers")
@@ -82,6 +112,8 @@ pub fn configure_agent(
                     "X-Ember-Agent".into(),
                     toml::Value::String("codex-cli".into()),
                 );
+            } else {
+                return write_sibling(dry_run);
             }
             let rendered = format!("# managed by ember\n{}", toml::to_string_pretty(&table)?);
             write_with_backup(agent_name, &target, &rendered, dry_run)

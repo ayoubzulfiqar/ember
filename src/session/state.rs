@@ -108,6 +108,19 @@ impl CachedSession {
         self.last_turn_at.load(Ordering::Relaxed)
     }
 
+    /// Reconstruct an approximate monotonic `Instant` from persisted unix-millis/nanos timestamp.
+    /// Correct across daemon restarts within system clock accuracy.
+    pub fn last_turn_instant(&self) -> Instant {
+        let last_ms = self.last_turn_at.load(Ordering::Relaxed) / 1_000_000;
+        let now_dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let elapsed = now_dur.saturating_sub(std::time::Duration::from_millis(last_ms));
+        Instant::now()
+            .checked_sub(elapsed)
+            .unwrap_or_else(Instant::now)
+    }
+
     pub fn set_last_turn_at_nanos(&self, nanos: u64) {
         self.last_turn_at.store(nanos, Ordering::Relaxed);
     }
@@ -228,6 +241,8 @@ pub struct TurnRecord {
     pub route_decision: String,
     pub cache_prediction: String,
     pub compacted: bool,
+    #[serde(default)]
+    pub derived_from_body: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

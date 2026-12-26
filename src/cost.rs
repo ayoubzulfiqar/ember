@@ -3,12 +3,14 @@ use crate::providers::usage::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input: f64,
     pub cache_read: f64,
     pub cache_create: f64,
     pub output: f64,
+    #[serde(default)]
+    pub provider_type: Option<String>,
 }
 
 impl From<PricingEntry> for ModelPricing {
@@ -18,6 +20,7 @@ impl From<PricingEntry> for ModelPricing {
             cache_read: e.cache_read,
             cache_create: e.cache_create,
             output: e.output,
+            provider_type: e.provider_type,
         }
     }
 }
@@ -29,6 +32,7 @@ impl From<&PricingEntry> for ModelPricing {
             cache_read: e.cache_read,
             cache_create: e.cache_create,
             output: e.output,
+            provider_type: e.provider_type.clone(),
         }
     }
 }
@@ -109,6 +113,7 @@ mod tests {
             cache_read: 0.30,
             cache_create: 3.75,
             output: 15.00,
+            provider_type: None,
         };
         let u = Usage {
             input_tokens: 100_000,
@@ -132,6 +137,7 @@ mod tests {
             cache_read: 0.075,
             cache_create: 1.875,
             output: 7.50,
+            provider_type: None,
         };
         let c = compute(Usage::default(), &p);
         approx_eq(c.total_usd, 0.0);
@@ -145,6 +151,7 @@ mod tests {
             cache_read: 0.075,
             cache_create: 1.875,
             output: 7.50,
+            provider_type: None,
         };
         let u = Usage {
             input_tokens: 360_000,

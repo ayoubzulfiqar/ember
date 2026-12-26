@@ -140,4 +140,39 @@ mod tests {
         assert_eq!(u.cache_create_tokens, 0);
         assert_eq!(u.output_tokens, 100);
     }
+
+    #[test]
+    fn test_anthropic_split_start_and_delta_exact() {
+        let mut cur = Usage::default();
+        let start: serde_json::Value = serde_json::from_str(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":843,"cache_read_input_tokens":12400,"cache_creation_input_tokens":0,"output_tokens":0}}}"#,
+        )
+        .unwrap();
+        let delta: serde_json::Value =
+            serde_json::from_str(r#"{"type":"message_delta","usage":{"output_tokens":127}}"#)
+                .unwrap();
+        merge(&mut cur, parse_anthropic(&start).unwrap());
+        merge(&mut cur, parse_anthropic(&delta).unwrap());
+        assert_eq!(
+            cur,
+            Usage {
+                input_tokens: 843,
+                cache_read_tokens: 12_400,
+                cache_create_tokens: 0,
+                output_tokens: 127,
+            }
+        );
+    }
+
+    #[test]
+    fn test_gemini_prompt_token_count_includes_cached() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"usageMetadata":{"promptTokenCount":50000,"cachedContentTokenCount":40000,"candidatesTokenCount":300}}"#,
+        )
+        .unwrap();
+        let u = parse_gemini(&v).unwrap();
+        assert_eq!(u.input_tokens, 10_000);
+        assert_eq!(u.cache_read_tokens, 40_000);
+        assert_eq!(u.output_tokens, 300);
+    }
 }

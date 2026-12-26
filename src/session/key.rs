@@ -37,7 +37,7 @@ pub fn project_hash(path: &str) -> String {
     hex::encode(&h.finalize()[..8])
 }
 
-/// Resolve `(project_hash, project_path)` from optional header, `EMBER_PROJECT` env, or `"default"`.
+/// Resolve `(project_hash, project_path)` from header, `EMBER_PROJECT` env, or `"default"`.
 pub fn resolve_project(header: Option<&str>) -> (String, PathBuf) {
     if let Some(h) = header.map(str::trim).filter(|s| !s.is_empty()) {
         let canon = canonicalize_project_path(Path::new(h));
@@ -57,4 +57,18 @@ pub fn resolve_project(header: Option<&str>) -> (String, PathBuf) {
     h.update(b"default");
     let hash = hex::encode(&h.finalize()[..8]);
     (hash, default_path)
+}
+
+/// Resolve agent name from header, `EMBER_AGENT` env, or `"default"`.
+pub fn resolve_agent(header: Option<&str>) -> String {
+    if let Some(h) = header.map(str::trim).filter(|s| !s.is_empty()) {
+        return h.to_string();
+    }
+    if let Ok(env_agent) = std::env::var("EMBER_AGENT") {
+        let trimmed = env_agent.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "default".to_string()
 }

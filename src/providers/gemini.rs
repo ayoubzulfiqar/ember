@@ -1,15 +1,32 @@
 use crate::providers::usage::{self, Usage};
 use crate::providers::Provider;
 
+/// Gemini provider adapter.
+///
+/// Quirk: Gemini's `usageMetadata.promptTokenCount` **includes**
+/// `cachedContentTokenCount` (unlike Anthropic where `input_tokens` is fresh-only).
+/// `usage::parse_gemini()` subtracts cached tokens via `saturating_sub(cached)`.
+/// `api_version` is pinned per adapter instance so future API version changes
+/// can adjust caching semantics cleanly.
 pub struct GeminiProvider {
     base_url: String,
+    api_version: String,
 }
 
 impl GeminiProvider {
     pub fn new(base_url: String) -> Self {
+        Self::with_version(base_url, "v1beta".to_string())
+    }
+
+    pub fn with_version(base_url: String, api_version: String) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
+            api_version,
         }
+    }
+
+    pub fn api_version(&self) -> &str {
+        &self.api_version
     }
 
     /// Build the Gemini generateContent or streamGenerateContent URL.

@@ -24,6 +24,7 @@ pub fn build(state: AppState) -> Router {
         .route("/v1/models/:model_action", post(handlers::gemini_generate))
         // Management endpoints
         .route("/_ember/health", get(handlers::mgmt_health))
+        .route("/_ember/status", get(handlers::mgmt_status))
         .route("/_ember/version", get(handlers::mgmt_version))
         .route("/_ember/projects", get(handlers::mgmt_projects_list))
         .route("/_ember/projects/:hash", get(handlers::mgmt_project_get))

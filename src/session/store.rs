@@ -75,6 +75,19 @@ pub struct TtlBucketStat {
     pub miss_pct: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrafficSummary {
+    pub sessions: i64,
+    pub turns: i64,
+    pub total_usd: f64,
+    pub cold_miss_usd: f64,
+    pub cold_miss_pct: f64,
+    pub fragile_derivation_turns: i64,
+    pub by_agent: Vec<(String, i64)>,
+    pub last_turn_ts: Option<i64>,
+    pub last_turn_agent: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct SqliteStore {
     pool: Pool<SqliteConnectionManager>,
@@ -125,6 +138,17 @@ impl SqliteStore {
             .context("failed to acquire SQLite connection")?;
         conn.execute_batch(MIGRATION_001)
             .context("failed to run migration 001_init.sql")?;
+        // Idempotent v0.2.0 column addition for fragile session derivation tracking.
+        let has_col: bool = conn
+            .prepare("PRAGMA table_info(turns)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "derived_from_body");
+        if !has_col {
+            conn.execute_batch(
+                "ALTER TABLE turns ADD COLUMN derived_from_body INTEGER DEFAULT 0;",
+            )?;
+        }
         Ok(())
     }
 
@@ -195,8 +219,8 @@ impl SqliteStore {
                             session_id, project_hash, agent, ts, model_requested, model_used,
                             provider, pause_seconds, input_tokens, cache_read_tokens,
                             cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
-                            route_decision, cache_prediction, compacted
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                            route_decision, cache_prediction, compacted, derived_from_body
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                         params![
                             t.session_id,
                             t.project_hash,
@@ -215,6 +239,7 @@ impl SqliteStore {
                             t.route_decision,
                             t.cache_prediction,
                             if t.compacted { 1i64 } else { 0i64 },
+                            if t.derived_from_body { 1i64 } else { 0i64 },
                         ],
                     )?;
                 }
@@ -411,7 +436,7 @@ impl SqliteStore {
             "SELECT session_id, project_hash, agent, ts, model_requested, model_used,
                     provider, pause_seconds, input_tokens, cache_read_tokens,
                     cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
-                    route_decision, cache_prediction, compacted
+                    route_decision, cache_prediction, compacted, COALESCE(derived_from_body, 0)
              FROM turns
              WHERE session_id = ?1
              ORDER BY ts DESC
@@ -437,6 +462,7 @@ impl SqliteStore {
                     route_decision: r.get(14)?,
                     cache_prediction: r.get(15)?,
                     compacted: r.get::<_, i64>(16)? != 0,
+                    derived_from_body: r.get::<_, i64>(17)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -755,6 +781,68 @@ impl SqliteStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn query_traffic_summary(&self, since_ms: i64) -> Result<TrafficSummary> {
+        let conn = self.pool.get()?;
+        let (sessions, turns, total_usd, cold_miss_usd, fragile): (i64, i64, f64, f64, i64) = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT session_id),
+                        COUNT(*),
+                        COALESCE(SUM(cost_usd), 0.0),
+                        COALESCE(SUM(cold_miss_usd), 0.0),
+                        COALESCE(SUM(CASE WHEN COALESCE(derived_from_body, 0) != 0 THEN 1 ELSE 0 END), 0)
+                 FROM turns
+                 WHERE ts >= ?1",
+                params![since_ms],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        let mut stmt = conn.prepare(
+            "SELECT agent, COUNT(DISTINCT session_id)
+             FROM turns
+             WHERE ts >= ?1
+             GROUP BY agent
+             ORDER BY COUNT(DISTINCT session_id) DESC",
+        )?;
+        let by_agent = stmt
+            .query_map(params![since_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let last: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT ts, agent FROM turns ORDER BY ts DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let cold_miss_pct = if total_usd > 0.0 {
+            (cold_miss_usd / total_usd) * 100.0
+        } else {
+            0.0
+        };
+        Ok(TrafficSummary {
+            sessions,
+            turns,
+            total_usd,
+            cold_miss_usd,
+            cold_miss_pct,
+            fragile_derivation_turns: fragile,
+            by_agent,
+            last_turn_ts: last.as_ref().map(|(ts, _)| *ts),
+            last_turn_agent: last.map(|(_, a)| a),
+        })
+    }
+
+    pub fn query_last_seen_by_agent(&self, agent: &str) -> Result<Option<i64>> {
+        let conn = self.pool.get()?;
+        let ts = conn
+            .query_row(
+                "SELECT MAX(ts) FROM turns WHERE agent = ?1",
+                params![agent],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(ts)
     }
 }
 

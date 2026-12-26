@@ -80,9 +80,10 @@ pub fn resolve_env_ref(val: &str) -> Option<String> {
 }
 
 /// Canonicalize a path if it exists; otherwise normalize lexically and strip trailing slash.
+/// Strips Windows extended-length `\\?\` prefix for clean display and consistent hashing.
 pub fn canonicalize_project_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return strip_windows_verbatim_prefix(canon);
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -98,6 +99,18 @@ pub fn canonicalize_project_path(path: &Path) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     }
+}
+
+/// Strip Windows `\\?\` canonicalization prefix when present.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
 }
 
 /// Default ember home directory: `~/.ember`.

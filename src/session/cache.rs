@@ -127,6 +127,19 @@ impl SessionCache {
         dirty_snapshots
     }
 
+    /// Return snapshots of sessions active within the last `window` (for `ember status --verbose`).
+    pub fn active_since(&self, now_nanos: u64, window: Duration) -> Vec<SessionSnapshot> {
+        let cutoff = now_nanos.saturating_sub(window.as_nanos() as u64);
+        let mut out = Vec::new();
+        for entry in self.entries.iter() {
+            if entry.value().last_turn_at_nanos() >= cutoff {
+                out.push(entry.value().snapshot());
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.last_turn_at));
+        out
+    }
+
     /// Snapshot all dirty sessions without evicting them.
     pub fn take_dirty_snapshots(&self) -> Vec<SessionSnapshot> {
         let mut out = Vec::new();

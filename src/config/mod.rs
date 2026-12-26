@@ -43,6 +43,7 @@ impl Default for Config {
                 cache_read: 0.075,
                 cache_create: 1.875,
                 output: 7.50,
+                provider_type: Some("gemini".to_string()),
             },
         );
         pricing.insert(
@@ -52,6 +53,7 @@ impl Default for Config {
                 cache_read: 0.075,
                 cache_create: 1.875,
                 output: 7.50,
+                provider_type: Some("gemini".to_string()),
             },
         );
         pricing.insert(
@@ -61,6 +63,7 @@ impl Default for Config {
                 cache_read: 0.30,
                 cache_create: 3.75,
                 output: 15.00,
+                provider_type: Some("gemini".to_string()),
             },
         );
         pricing.insert(
@@ -70,6 +73,7 @@ impl Default for Config {
                 cache_read: 0.30,
                 cache_create: 3.75,
                 output: 15.00,
+                provider_type: Some("anthropic".to_string()),
             },
         );
         pricing.insert(
@@ -79,6 +83,7 @@ impl Default for Config {
                 cache_read: 1.25,
                 cache_create: 2.50,
                 output: 10.00,
+                provider_type: Some("openai".to_string()),
             },
         );
 
@@ -269,12 +274,14 @@ impl KeepaliveConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PricingEntry {
     pub input: f64,
     pub cache_read: f64,
     pub cache_create: f64,
     pub output: f64,
+    #[serde(default)]
+    pub provider_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +400,7 @@ pub struct PricingFragment {
     pub cache_read: Option<f64>,
     pub cache_create: Option<f64>,
     pub output: Option<f64>,
+    pub provider_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -525,11 +533,12 @@ impl Config {
         }
         if let Some(pricing) = &frag.pricing {
             for (model, entry) in pricing {
-                let existing = self.pricing.get(model).copied().unwrap_or(PricingEntry {
+                let existing = self.pricing.get(model).cloned().unwrap_or(PricingEntry {
                     input: 0.0,
                     cache_read: 0.0,
                     cache_create: 0.0,
                     output: 0.0,
+                    provider_type: None,
                 });
                 self.pricing.insert(
                     model.clone(),
@@ -538,6 +547,7 @@ impl Config {
                         cache_read: entry.cache_read.unwrap_or(existing.cache_read),
                         cache_create: entry.cache_create.unwrap_or(existing.cache_create),
                         output: entry.output.unwrap_or(existing.output),
+                        provider_type: entry.provider_type.clone().or(existing.provider_type),
                     },
                 );
             }

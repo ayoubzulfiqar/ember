@@ -6,7 +6,8 @@ use futures::{Stream, StreamExt};
 /// Forward raw SSE bytes verbatim while extracting usage only from relevant events.
 ///
 /// Forwarding raw `Bytes` directly avoids re-serializing every event and keeps
-/// 1MB stream overhead well below 5ms.
+/// 1MB stream overhead well below 5ms. Handles arbitrary TCP chunk splits by
+/// buffering only the incomplete trailing line across chunks.
 pub async fn forward_sse(
     mut upstream: impl Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
     mut forward: impl FnMut(Bytes) -> Result<(), axum::Error> + Send + 'static,
@@ -26,13 +27,25 @@ pub async fn forward_sse(
             break;
         }
 
-        // Fast-path: if we have no buffered partial line and this chunk contains none of the
-        // marker needles we care about, skip line parsing completely.
-        let need_scan = !pending.is_empty()
-            || contains_bytes(&chunk, b"usage")
+        // Fast-path: if there is no buffered partial line AND this chunk has no markers
+        // AND ends cleanly on a newline boundary, we can skip scanning completely.
+        let has_marker = contains_bytes(&chunk, b"usage")
             || contains_bytes(&chunk, b"message_stop")
             || contains_bytes(&chunk, b"[DONE]");
-        if !need_scan {
+        if pending.is_empty() && !has_marker {
+            if chunk.ends_with(b"\n") {
+                continue;
+            }
+            // Buffer only the incomplete trailing line so a split `data: {...}` line
+            // containing `"usage"` in the next TCP chunk is reassembled intact.
+            let tail_start = chunk
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if chunk.len() - tail_start <= 256 * 1024 {
+                pending.extend_from_slice(&chunk[tail_start..]);
+            }
             continue;
         }
 
@@ -85,7 +98,6 @@ pub async fn forward_sse(
         if start > 0 {
             pending.drain(..start);
         }
-        // Guard against unbounded buffering on malformed streams with no newlines.
         if pending.len() > 256 * 1024 {
             pending.clear();
         }

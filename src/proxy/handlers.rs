@@ -15,7 +15,7 @@ use crate::report;
 use crate::router::{self, RouteDecision};
 use crate::session::cache::SessionCache;
 use crate::session::derive;
-use crate::session::key::{resolve_project, SessionKey};
+use crate::session::key::{resolve_agent, resolve_project, SessionKey};
 use crate::session::state::{CompactionRecord, TurnRecord};
 use crate::session::store::SqliteStore;
 use crate::session::write_behind::{StoreWrite, WriteBehind};
@@ -73,10 +73,7 @@ fn check_admin_auth(
 ) -> Result<(), ProxyError> {
     let cfg = state.config.load();
     if let Some(expected) = cfg.server.resolved_admin_token() {
-        let auth = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let auth = get_header_ci(headers, "authorization").unwrap_or("");
         let bearer = auth.strip_prefix("Bearer ").unwrap_or("");
         if bearer != expected {
             return Err(ProxyError::Unauthorized);
@@ -106,6 +103,32 @@ pub async fn mgmt_health(
         StatusCode::OK,
         Json(json!({ "status": "ok", "uptime_ms": uptime_ms })),
     ))
+}
+
+pub async fn mgmt_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let uptime_ms = state.started_at.elapsed().as_millis() as u64;
+    let active_sessions = state
+        .cache
+        .active_since(now_unix_nanos(), Duration::from_secs(300));
+    let since_1h = now_unix_ms().saturating_sub(3600 * 1000);
+    let store = state.store.clone();
+    let traffic = tokio::task::spawn_blocking(move || store.query_traffic_summary(since_1h))
+        .await
+        .map_err(|e| ProxyError::Internal(e.into()))??;
+    Ok(Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "uptime_ms": uptime_ms,
+        "config_path": state.config.path().to_string_lossy(),
+        "active_sessions": active_sessions,
+        "traffic_1h": traffic,
+    })))
 }
 
 pub async fn mgmt_version(
@@ -366,7 +389,9 @@ pub async fn mgmt_ttl_list(
     let models: Vec<Value> = reg
         .entries()
         .into_iter()
-        .map(|(pat, dur)| json!({ "pattern": pat, "ttl": format_duration(dur), "seconds": dur.as_secs() }))
+        .map(|(pat, dur)| {
+            json!({ "pattern": pat, "ttl": format_duration(dur), "seconds": dur.as_secs() })
+        })
         .collect();
     Ok(Json(json!({
         "enabled": reg.is_enabled(),
@@ -501,17 +526,30 @@ pub async fn proxy_models_get(
     passthrough_request(&state.client, reqwest::Method::GET, &url, &headers, None).await
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|v| v.to_str().ok())
-}
-
 fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
     matches!(
-        header_str(headers, name)
+        get_header_ci(headers, name)
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref(),
         Some("1") | Some("true") | Some("yes")
     )
+}
+
+fn maybe_capture_response(provider: &str, session_id: &str, ext: &str, data: &[u8]) {
+    let Ok(dir) = std::env::var("EMBER_CAPTURE_DIR") else {
+        return;
+    };
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let path = std::path::PathBuf::from(dir);
+    if std::fs::create_dir_all(&path).is_err() {
+        return;
+    }
+    let safe_sid = session_id.replace(':', "_");
+    let fname = format!("{}-{provider}-{safe_sid}.{ext}", now_unix_ms());
+    let _ = std::fs::write(path.join(fname), data);
 }
 
 async fn handle_tracked_post(
@@ -525,15 +563,18 @@ async fn handle_tracked_post(
     let now_nanos = now_unix_nanos();
     let now_ms = (now_nanos / 1_000_000) as i64;
 
-    // 1. Project & agent resolution
-    let (proj_hash, proj_path) = resolve_project(header_str(&headers, X_EMBER_PROJECT));
-    let agent = header_str(&headers, X_EMBER_AGENT)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_string();
+    // Combined header fallback: X-Ember-Config: project=<path>;agent=<name>;session=<id>
+    let combined = get_header_ci(&headers, X_EMBER_CONFIG)
+        .map(parse_combined_config)
+        .unwrap_or_default();
 
-    // 2. Parse body once (JSON Value) for model, conversation derivation, compaction, streaming flag
+    // 1. Project & agent resolution (case-insensitive header → combined → env → default)
+    let proj_hdr = get_header_ci(&headers, X_EMBER_PROJECT).or(combined.project.as_deref());
+    let (proj_hash, proj_path) = resolve_project(proj_hdr);
+    let agent_hdr = get_header_ci(&headers, X_EMBER_AGENT).or(combined.agent.as_deref());
+    let agent = resolve_agent(agent_hdr);
+
+    // 2. Parse body once (JSON Value)
     let parsed_body: Value =
         serde_json::from_slice(&body).unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
 
@@ -557,14 +598,24 @@ async fn handle_tracked_post(
     });
 
     // 3. Derive conversation_id & build SessionKey
-    let conv_id = derive::resolve_conversation_id(
-        header_str(&headers, X_EMBER_SESSION),
-        &proj_hash,
-        &agent,
-        &parsed_body,
-    );
-    let key = SessionKey::new(&proj_hash, &agent, &conv_id);
+    let sess_hdr = get_header_ci(&headers, X_EMBER_SESSION)
+        .or(combined.session.as_deref())
+        .or_else(|| get_header_ci(&headers, "x-session-id"));
+    let conv_hdr = get_header_ci(&headers, X_EMBER_CONVERSATION_ID);
+    let derived =
+        derive::resolve_conversation(sess_hdr, conv_hdr, &proj_hash, &agent, &parsed_body);
+    let key = SessionKey::new(&proj_hash, &agent, &derived.id);
     let session_id = key.to_storage_id();
+    let derived_from_body = derived.fragile;
+
+    tracing::debug!(
+        agent = %agent,
+        project_hash = %proj_hash,
+        session = %derived.id,
+        session_source = derived.source,
+        model = %requested_model,
+        "handling tracked request"
+    );
 
     // Cancel any active keepalive immediately when a new user request arrives.
     state.keepalive.cancel(&session_id);
@@ -637,8 +688,9 @@ async fn handle_tracked_post(
             &state.client,
             &cfg,
             target_json,
-            header_str(&headers, "authorization"),
-            header_str(&headers, "x-api-key").or_else(|| header_str(&headers, "x-goog-api-key")),
+            get_header_ci(&headers, "authorization"),
+            get_header_ci(&headers, "x-api-key")
+                .or_else(|| get_header_ci(&headers, "x-goog-api-key")),
         )
         .await
         {
@@ -678,7 +730,7 @@ async fn handle_tracked_post(
         }
     }
 
-    // 9. Determine upstream URL (for Gemini, rewrite URL if model changed)
+    // 9. Determine upstream URL
     let url = if gemini_override.is_some() {
         let bare = strip_provider_prefix(&model_used);
         let action = if is_streaming {
@@ -699,14 +751,15 @@ async fn handle_tracked_post(
     req = copy_passthrough_headers(req, &headers);
     let upstream = req.body(outbound_body).send().await?;
     let status = upstream.status();
-    let content_type = upstream.headers().get("content-type").cloned();
+    let upstream_headers = upstream.headers().clone();
+    let content_type = upstream_headers.get("content-type").cloned();
     let upstream_is_sse = content_type
         .as_ref()
         .and_then(|v| v.to_str().ok())
         .map(|s| s.contains("text/event-stream"))
         .unwrap_or(false);
 
-    // Ensure project record exists in DB (async write-behind, never blocks hot path).
+    // Ensure project record exists in DB (async write-behind).
     state.write_behind.push(StoreWrite::UpsertProject {
         hash: proj_hash.clone(),
         path: proj_path.clone(),
@@ -716,10 +769,20 @@ async fn handle_tracked_post(
 
     let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
     let no_keepalive = header_truthy(&headers, X_EMBER_NO_KEEPALIVE);
-    let auth_header = header_str(&headers, "authorization").map(String::from);
-    let api_key_header = header_str(&headers, "x-api-key").map(String::from);
+    let auth_header = get_header_ci(&headers, "authorization").map(String::from);
+    let api_key_header = get_header_ci(&headers, "x-api-key").map(String::from);
 
-    if upstream_is_sse || is_streaming {
+    if upstream_is_sse || (is_streaming && status.is_success()) {
+        let capture_enabled = std::env::var("EMBER_CAPTURE_DIR")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let captured_buf = if capture_enabled {
+            Some(Arc::new(parking_lot::Mutex::new(Vec::<u8>::new())))
+        } else {
+            None
+        };
+        let captured_for_cb = captured_buf.clone();
+
         let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(64);
         let upstream_stream = upstream.bytes_stream();
         let state_bg = state.clone();
@@ -740,6 +803,9 @@ async fn handle_tracked_post(
             let usage = sse::forward_sse(
                 upstream_stream,
                 move |chunk| {
+                    if let Some(buf) = &captured_for_cb {
+                        buf.lock().extend_from_slice(&chunk);
+                    }
                     tx_clone.try_send(Ok(chunk)).map_err(|_| {
                         axum::Error::new(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
@@ -751,6 +817,10 @@ async fn handle_tracked_post(
             )
             .await;
             drop(tx);
+
+            if let Some(buf) = captured_buf {
+                maybe_capture_response(provider_bg.name(), &session_id_bg, "sse", &buf.lock());
+            }
 
             let finalize_nanos = now_unix_nanos();
             finalize_turn(
@@ -769,6 +839,7 @@ async fn handle_tracked_post(
                 &pred_str,
                 compacted,
                 compaction_cost_usd,
+                derived_from_body,
                 finalize_nanos,
                 ttl_nanos,
                 no_keepalive,
@@ -783,6 +854,7 @@ async fn handle_tracked_post(
         } else {
             resp = resp.header("content-type", "text/event-stream");
         }
+        resp = copy_rate_limit_headers(&upstream_headers, resp);
         resp = apply_ember_headers(
             resp,
             &session_id,
@@ -800,6 +872,7 @@ async fn handle_tracked_post(
             .map_err(|e| ProxyError::Internal(e.into()))
     } else {
         let resp_bytes = upstream.bytes().await?;
+        maybe_capture_response(provider.name(), &session_id, "json", &resp_bytes);
         let parsed_usage = serde_json::from_slice::<Value>(&resp_bytes)
             .ok()
             .and_then(|j| provider.parse_usage(&j))
@@ -822,6 +895,7 @@ async fn handle_tracked_post(
             decision.prediction_str(),
             compacted,
             compaction_cost_usd,
+            derived_from_body,
             finalize_nanos,
             ttl_nanos,
             no_keepalive,
@@ -833,6 +907,7 @@ async fn handle_tracked_post(
         if let Some(ct) = content_type {
             resp = resp.header("content-type", ct);
         }
+        resp = copy_rate_limit_headers(&upstream_headers, resp);
         resp = apply_ember_headers(
             resp,
             &session_id,
@@ -868,6 +943,7 @@ fn finalize_turn(
     cache_prediction: &str,
     compacted: bool,
     _compaction_cost_usd: f64,
+    derived_from_body: bool,
     now_nanos: u64,
     ttl_nanos: u64,
     no_keepalive: bool,
@@ -879,6 +955,7 @@ fn finalize_turn(
         cache_read: 0.0,
         cache_create: 0.0,
         output: 0.0,
+        provider_type: None,
     });
     let turn_cost = cost::compute(usage, &pricing);
     let ctx_tokens = usage.total_context_tokens();
@@ -916,6 +993,7 @@ fn finalize_turn(
         route_decision: route_decision.to_string(),
         cache_prediction: cache_prediction.to_string(),
         compacted,
+        derived_from_body,
     }));
 
     if !no_keepalive && provider_name == "anthropic" {
@@ -984,10 +1062,17 @@ fn copy_passthrough_headers(
         let lower = name.as_str();
         if lower == "authorization"
             || lower == "content-type"
+            || lower == "accept"
+            || lower == "accept-language"
+            || lower == "user-agent"
             || lower == "x-api-key"
             || lower == "x-goog-api-key"
+            || lower == "http-referer"
+            || lower == "x-title"
+            || lower == "x-session-id"
             || lower.starts_with("anthropic-")
             || lower.starts_with("openai-")
+            || lower.starts_with("x-stainless-")
         {
             req = req.header(name, val);
         }
@@ -1009,12 +1094,14 @@ async fn passthrough_request(
     }
     let upstream = req.send().await?;
     let status = upstream.status();
-    let content_type = upstream.headers().get("content-type").cloned();
+    let upstream_headers = upstream.headers().clone();
+    let content_type = upstream_headers.get("content-type").cloned();
     let stream = upstream.bytes_stream();
     let mut resp = Response::builder().status(status);
     if let Some(ct) = content_type {
         resp = resp.header("content-type", ct);
     }
+    resp = copy_rate_limit_headers(&upstream_headers, resp);
     resp.body(Body::from_stream(stream))
         .map_err(|e| ProxyError::Internal(e.into()))
 }
