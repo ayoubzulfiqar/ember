@@ -1,0 +1,17 @@
+You are compacting a coding agent's conversation history. Summarize the
+following messages into structured markdown. Preserve verbatim:
+- Every file path mentioned (format: path/to/file.ext)
+- Every symbol name / function name / type name (format: SymbolName or Type::method)
+- Every decision made and its rationale
+- Every open question or unresolved issue
+- Every user-stated constraint
+- Every error message (verbatim)
+
+Delete: pleasantries, redundant tool-call details, intermediate reasoning that
+led to conclusions already captured.
+
+Output ≤ {target_tokens} tokens of markdown with sections: Decisions, Open
+Questions, Modified Files, Symbol References, Constraints, Errors.
+
+Messages:
+{older_messages}
