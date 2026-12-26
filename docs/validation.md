@@ -1,61 +1,51 @@
-# Ember Validation Protocol (5–15 minutes)
+# Universal Validation Guide
 
-Quick real-traffic validation using **Hermes** or **Kilo Code** with a free OpenAI-compatible model (no Claude Code required, no 1-hour soak needed).
+Validate `ember` with **any agent** and **any provider** in 5–15 minutes.
 
-## Quick Setup (1 min)
+## Discover What You Can Validate Right Now
 
-Point ember's OpenAI upstream at your provider's OpenAI-compatible base URL in `~/.ember/default-config.toml` (or a temporary config file):
-
-```toml
-[providers.openai]
-base_url = "https://inference-api.nousresearch.com/v1" # Hermes default
+```bash
+ember validation discover
+ember validation list
 ```
 
-Start ember with debug logs and optional capture enabled:
+## Generic Parameterized Scenarios
+
+| Scenario | Flags | Purpose |
+|---|---|---|
+| `cache-ttl` | `--provider P --model M` | Measure empirical cache TTL via increasing pauses |
+| `agent-session` | `--agent A --provider P` | Verify headers and session ID stability |
+| `cost-cross-check` | `--provider P` | Compare 24h ember totals to billing console (degrades to unverifiable if no console) |
+| `routing-savings` | `--provider P --warm-model W --cold-tier-model C` | Compare baseline vs `cache_aware` routing |
+| `cross-project-isolation` | any | Confirm two projects' sessions never collide |
+| `compaction-trigger` | any | Confirm compaction fires above `trigger_tokens` |
+| `keepalive` | `--provider P` | Verify keepalive keeps implicit cache warm |
+
+All scenarios accept `--auto`, `--dry-run`, `--duration <mins>`, and `--scenario-file <path>`. Runs are persisted crash-safely to `~/.ember/validation/<run-id>.json` and exportable via `ember validation export <run-id> --format md`.
+
+## Fast 5–15 Minute Check (Hermes / Kilo Code / Any OpenAI-Compatible Provider)
+
+Register any custom provider in `~/.ember/default-config.toml`:
+
+```toml
+[providers."my-provider"]
+type = "openai-compatible"
+base_url = "https://inference-api.nousresearch.com/v1"
+```
+
+Run ember and wrap or invoke your agent:
 
 ```bash
 EMBER_CAPTURE_DIR=/tmp/ember-captures RUST_LOG=debug ember serve
+ember wrap hermes chat --base-url http://127.0.0.1:8080/v1 -m "upstage/solar-mini-4-5:free" -q "Reply with exactly: ok" --oneshot
 ```
 
-## Option A — Hermes (recommended, zero config changes)
+Then verify:
+1. `ember doctor --costs`
+2. `ember status --verbose`
+3. `ember costs attribution --since 1h --group-by pause_bucket`
+4. `ember capture redact /tmp/ember-captures/<file>.sse > tests/fixtures/real/<name>.sse`
 
-Hermes already accepts `--base-url` and `--pass-session-id` directly:
+## Fragile Session Derivation
 
-```bash
-export EMBER_PROJECT="$(pwd)"
-export EMBER_AGENT="hermes"
-
-# Turn 1 (set EMBER_SESSION for guaranteed non-fragile session IDs)
-hermes chat --base-url http://127.0.0.1:8080/v1 --pass-session-id \
-  -m "upstage/solar-mini-4-5:free" -q "Reply with just: ok" --oneshot
-
-# Wait 90–120s, then send Turn 2 (resume same session)
-hermes chat --base-url http://127.0.0.1:8080/v1 --pass-session-id \
-  --continue -m "upstage/solar-mini-4-5:free" -q "Reply with just: ok 2" --oneshot
-```
-
-## Option B — Kilo Code (free models)
-
-Kilo Code exposes free models (e.g. `kilo/kilo-auto/free`, `kilo/openrouter/free`, `kilo/upstage/solar-mini-4-5-free`). Point a project-local OpenAI-compatible provider block at `http://127.0.0.1:8080/v1` in `kilo.jsonc`, and set:
-
-```bash
-export EMBER_PROJECT="$(pwd)"
-export EMBER_AGENT="kilocode"
-kilo run -m ember/upstage/solar-mini-4-5:free "Reply with just: ok"
-```
-
-## 5-Step Check (5–15 min total)
-
-1. **See requests (1 min):** Confirm debug logs show `agent=hermes` (or `kilocode`), `project_hash=<16 hex>`, and a stable `session=<id>` (not `project_hash=default`).
-2. **Pause timing (2–3 min):** Send turn 1, pause 90–120s, send turn 2. Run `ember sessions show <id>` and confirm `pause` ≈ 90–120s.
-3. **Token counts & cost (2 min):** Run `ember sessions cost <id>` and check `fresh`, `cache_read`, `output` match provider usage. (Update rates manually via `ember pricing update --from-file pricing.json` if needed.)
-4. **Health & diagnostics (1 min):** Run `ember doctor` and `ember status --verbose` — verify active session appears and check for any `session_derived_from=body` warnings.
-5. **Attribution table (2–5 min):** Run `ember costs attribution --since 1h --group-by pause_bucket` to verify bucket counts and cold-miss breakdown.
-
-## Optional: Capture a Redacted Fixture
-
-```bash
-ember capture redact /tmp/ember-captures/<timestamp>-openai-<session>.sse > tests/fixtures/real/hermes_free.sse
-```
-
-Always inspect redacted output before committing to confirm no prompt text or credentials remain.
+If `ember doctor` warns about `session_derived_from=body`, the client did not send `X-Ember-Session`, `X-Ember-Conversation-ID`, or `x-session-id` (observed on Hermes v1.1.1 even with `--pass-session-id`). Use `ember wrap <agent>` or set `EMBER_SESSION` explicitly for guaranteed session stability.

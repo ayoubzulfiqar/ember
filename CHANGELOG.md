@@ -1,40 +1,49 @@
 # Changelog
 
+## v1.0.0 (includes v0.3.0 validation & ship prep)
+
+### Universal Agent Onboarding & Provider Registry
+- Added `ember wrap <command> [args...]` setting standard proxy + `EMBER_*` env vars and exec'ing the target binary.
+- Added TOML agent manifest system (`src/agents/manifest.rs`) with 11 built-in manifests (`claude-code`, `codex-cli`, `gemini-cli`, `opencode`, `aider`, `continue`, `cline`, `cursor`, `windsurf`, `hermes`, `kilo`) and user overrides in `~/.ember/agents.d/*.toml`.
+- Added `ember agent register [name] [--from-template <t>]` and `ember agents discover`.
+- Added config-driven `[providers."<name>"]` registry with `type = "openai-compatible" | "anthropic-compatible" | "gemini-compatible"` selected via `X-Ember-Provider`.
+
+### Validation Harnesses
+- Added `ember validation` subcommand (`list`, `discover`, `run [--provider] [--agent] [--model] [--warm-model] [--cold-tier-model] [--duration] [--dry-run] [--auto] [--scenario-file]`, `report`, `export --format md`).
+- Parameterized generic scenarios (`cache-ttl`, `agent-session`, `cost-cross-check`, `routing-savings`, `cross-project-isolation`, `compaction-trigger`, `keepalive`) with `compute_empirical_ttl()` and graceful `"unverifiable"` handling for providers without billing consoles.
+- Crash-safe run persistence under `~/.ember/validation/`.
+
+### Savings & Cost Cross-Checks
+- Added `ember savings snapshot [--name] [--since] [--project] [--auto]` and `ember savings report [--baseline] [--current] [--latest] [--json]`.
+- Added `ember doctor --costs` with 24h provider totals and last cross-check timestamps.
+- Added `ember costs compare --provider <p> --from-console-file <path>`.
+
+### Packaging & Docs
+- Added Homebrew formula ([packaging/homebrew/Formula/ember.rb](packaging/homebrew/Formula/ember.rb)), multi-stage distroless [Dockerfile](Dockerfile), [install.sh](install.sh), `cargo-dist` metadata in `Cargo.toml`, and [.github/workflows/release.yml](.github/workflows/release.yml).
+- Added [docs/case-study.md](docs/case-study.md) scaffold, [docs/savings.md](docs/savings.md), [docs/config.md](docs/config.md), [docs/cli.md](docs/cli.md), and [docs/manual-setup.md](docs/manual-setup.md).
+- Restructured [README.md](README.md) to lead with the problem, solution, install, and proof.
+
 ## v0.2.0
 
 ### Real-world correctness fixes
-- Added `X-Ember-Config` combined header format (`project=...;agent=...;session=...`), case-insensitive header extraction (`get_header_ci`), `EMBER_AGENT` / `EMBER_SESSION` env var fallbacks, and `X-Ember-Session` emission in Claude Code init.
-- Revised session ID derivation order (`X-Ember-Session` → `EMBER_SESSION` → `X-Ember-Conversation-ID` → `body.user` + last user message → `body.user` → first user message) with sanitization (alphanumeric + `-_.`, max 128 chars), warning logs, and persistent `derived_from_body` tracking.
-- Verified split Anthropic SSE usage merging (`message_start` + `message_delta`) across simulated TCP chunk boundaries.
-- Added `api_version` field and documentation for Gemini `promptTokenCount` inclusion semantics.
-- Documented OpenAI-compatible providers omitting `prompt_tokens_details` (Groq, Ollama, vLLM), added DEBUG diagnostics, and added `provider_type` to `ModelPricing`.
-- Filtered `.bak`, `.ember-bak`, `.tmp`, `.swp`, and non-`.toml` files from the config file watcher.
-- Preserved unrelated keys and `[headers]` when merging `.codex/config.toml`, falling back to sibling `.ember.toml` on unrecognized schemas.
-- Added `CachedSession::last_turn_instant()` and verified ~300s pause preservation across daemon restart.
+- Fixed Cloudflare WAF HTTP 403 by passing through `User-Agent`, `Accept`, `x-stainless-*`, `http-referer`, `x-title`, and `x-session-id` (caught live via Hermes).
+- Guarded SSE streaming on 2xx responses so upstream error payloads aren't parsed as SSE.
+- Fixed split-TCP-chunk usage loss by buffering incomplete trailing SSE lines.
+- Added `X-Ember-Config` combined header, case-insensitive header extraction, `EMBER_AGENT`/`EMBER_SESSION`/`X-Ember-Session` fallbacks, revised session derivation with `derived_from_body` tracking, Gemini `api_version` docs, OpenAI no-cache hints + `provider_type`, `.bak`/`.tmp`/`.swp` watcher filter, safe Codex merge + `.ember.toml` fallback, and `CachedSession::last_turn_instant()`.
 
 ### Diagnostics & polish
-- Added `ember doctor [--json] [--fix]` (daemon, provider `HEAD`, agent config checks, 1h traffic & fragile derivation warnings; exits non-zero on failure).
-- Added `ember status --verbose [--json]` backed by `GET /_ember/status` (in-memory active sessions + 1h SQLite summary).
-- Added opt-in `EMBER_CAPTURE_DIR` response capture and `ember capture redact <file>`.
-- Added `ember uninstall --verify`, `ember pricing show|update --from-file`, rate-limit header forwarding (`X-RateLimit-*`, `Retry-After`), global `--log-format text|json`, Windows verbatim path prefix stripping, and Windows CI matrix.
-- Added `docs/validation.md`, `docs/doctor.md`, and `tests/fixtures/real/README.md`.
+- Added `ember doctor [--json] [--fix]`, `ember status --verbose [--json]` + `GET /_ember/status`, `EMBER_CAPTURE_DIR` + `ember capture redact`, `ember uninstall --verify`, `ember pricing show|update`, rate-limit header forwarding, `--log-format text|json`, Windows path stripping, and Windows CI matrix.
+- Added real redacted Hermes SSE fixture (`tests/fixtures/real/hermes_solar_mini_2026_12_26.sse`).
 
 ## v0.1.0
 
-- Local HTTP/SSE proxy for Anthropic (`/v1/messages`), OpenAI (`/v1/chat/completions`, `/v1/responses`), and Gemini (`:generateContent`, `:streamGenerateContent`).
-- Lock-free hot path: `DashMap` session cache, `ArcSwap` config store with `notify` hot-reload, batched write-behind SQLite queue.
-- 6-layer TOML configuration hierarchy with strict validation.
-- Pure cache-aware router (`router::decide`) with glob-based TTL registry (`TtlRegistry`).
-- Per-turn cost and `cold_miss_usd` attribution across pause buckets, models, and sessions.
-- Opt-in context compaction with prompt template, fail-open behavior, and cost tracking.
-- Opt-in Anthropic cache keepalive scheduler with `CancellationToken` cancellation and cost logging.
-- Agent auto-detection, safe backup-backed configuration (`ember init`), and clean restore (`ember uninstall`).
-- CLI subcommands for sessions, costs, agents, TTLs (including empirical `ttl suggest`), keepalive, config, and user-level daemon install (systemd / launchd).
+- Local HTTP/SSE proxy for Anthropic, OpenAI-compatible, and Gemini APIs.
+- Lock-free hot path (`DashMap`, `ArcSwap`, write-behind SQLite batching).
+- 6-layer TOML config with hot-reload, TTL registry, pure `cache_aware` router, attribution reporting, opt-in compaction, opt-in Anthropic keepalive, and agent auto-config/restore.
 
 ## Future
 
-- Byte-exact SSE forwarding via `memchr` if a client breaks on re-serialized events.
+- Byte-exact `memchr`-accelerated SSE scanner if profiling warrants.
 - Optional `tiktoken-rs` token estimation for compaction.
-- Homebrew tap & `cargo-dist` release automation.
-- Transcript parsing fallback for agents that cannot route through the HTTP proxy.
-- Multi-provider fallback strategies beyond `cache_aware`.
+- Alerting / notifications if users request them.
+- Transcript parsing fallback for agents that cannot route through HTTP.
