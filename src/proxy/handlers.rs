@@ -1,0 +1,1020 @@
+use crate::agents::detect;
+use crate::compaction;
+use crate::config::ConfigStore;
+use crate::cost;
+use crate::keepalive::KeepaliveRegistry;
+use crate::providers::anthropic::AnthropicProvider;
+use crate::providers::gemini::GeminiProvider;
+use crate::providers::openai::OpenAiProvider;
+use crate::providers::usage::Usage;
+use crate::providers::Provider;
+use crate::proxy::errors::ProxyError;
+use crate::proxy::headers::*;
+use crate::proxy::sse;
+use crate::report;
+use crate::router::{self, RouteDecision};
+use crate::session::cache::SessionCache;
+use crate::session::derive;
+use crate::session::key::{resolve_project, SessionKey};
+use crate::session::state::{CompactionRecord, TurnRecord};
+use crate::session::store::SqliteStore;
+use crate::session::write_behind::{StoreWrite, WriteBehind};
+use crate::ttl::TtlRegistry;
+use crate::util::{
+    format_duration, infer_provider, normalize_model_name, now_unix_ms, now_unix_nanos,
+    parse_duration, strip_provider_prefix,
+};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<ConfigStore>,
+    pub cache: SessionCache,
+    pub store: SqliteStore,
+    pub write_behind: WriteBehind,
+    pub keepalive: KeepaliveRegistry,
+    pub client: reqwest::Client,
+    pub started_at: Instant,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionsQuery {
+    pub since: Option<String>,
+    pub agent: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AttributionQuery {
+    pub since: Option<String>,
+    pub group_by: Option<String>,
+}
+
+pub async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+fn check_admin_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+) -> Result<(), ProxyError> {
+    let cfg = state.config.load();
+    if let Some(expected) = cfg.server.resolved_admin_token() {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let bearer = auth.strip_prefix("Bearer ").unwrap_or("");
+        if bearer != expected {
+            return Err(ProxyError::Unauthorized);
+        }
+        return Ok(());
+    }
+    if let Some(ConnectInfo(addr)) = connect_info {
+        if !addr.ip().is_loopback() {
+            return Err(ProxyError::Unauthorized);
+        }
+    }
+    Ok(())
+}
+
+// ============================================================
+// Management endpoints
+// ============================================================
+
+pub async fn mgmt_health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let uptime_ms = state.started_at.elapsed().as_millis() as u64;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "uptime_ms": uptime_ms })),
+    ))
+}
+
+pub async fn mgmt_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "git_sha": option_env!("EMBER_GIT_SHA").unwrap_or("unknown"),
+            "build_time": option_env!("EMBER_BUILD_TIME").unwrap_or("unknown"),
+        })),
+    ))
+}
+
+pub async fn mgmt_projects_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let store = state.store.clone();
+    let projects = tokio::task::spawn_blocking(move || store.query_projects())
+        .await
+        .map_err(|e| ProxyError::Internal(e.into()))??;
+    Ok(Json(projects))
+}
+
+pub async fn mgmt_project_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let store = state.store.clone();
+    let proj = tokio::task::spawn_blocking(move || store.query_project(&hash))
+        .await
+        .map_err(|e| ProxyError::Internal(e.into()))??;
+    match proj {
+        Some(p) => Ok(Json(p)),
+        None => Err(ProxyError::NotFound("project not found".into())),
+    }
+}
+
+pub async fn mgmt_sessions_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path(hash): Path<String>,
+    Query(q): Query<SessionsQuery>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let since_ms = match q.since.as_deref() {
+        Some(s) => {
+            let d = parse_duration(s).map_err(|e| ProxyError::BadRequest(e.to_string()))?;
+            Some(now_unix_ms().saturating_sub(d.as_millis() as i64))
+        }
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let agent = q.agent;
+    let store = state.store.clone();
+    let sessions = tokio::task::spawn_blocking(move || {
+        store.query_sessions(Some(&hash), agent.as_deref(), since_ms, limit, offset)
+    })
+    .await
+    .map_err(|e| ProxyError::Internal(e.into()))??;
+    Ok(Json(sessions))
+}
+
+pub async fn mgmt_session_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path((_hash, id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let store = state.store.clone();
+    let id_clone = id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let session = store.load_session(&id_clone)?;
+        let turns = store.query_session_turns(&id_clone, 50)?;
+        let compactions = store.query_session_compactions(&id_clone)?;
+        let keepalives = store.query_session_keepalives(&id_clone)?;
+        anyhow::Ok((session, turns, compactions, keepalives))
+    })
+    .await
+    .map_err(|e| ProxyError::Internal(e.into()))??;
+
+    let Some(session) = res.0 else {
+        return Err(ProxyError::NotFound("session not found".into()));
+    };
+    Ok(Json(json!({
+        "session": session,
+        "turns": res.1,
+        "compactions": res.2,
+        "keepalives": res.3,
+    })))
+}
+
+pub async fn mgmt_session_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path((_hash, id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    state.keepalive.cancel(&id);
+    if let Some(cached) = state.cache.get_by_storage_id(&id) {
+        state.cache.remove(&cached.key);
+    }
+    let store = state.store.clone();
+    let deleted = tokio::task::spawn_blocking(move || store.delete_session(&id))
+        .await
+        .map_err(|e| ProxyError::Internal(e.into()))??;
+    if !deleted {
+        return Err(ProxyError::NotFound("session not found".into()));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+pub async fn mgmt_session_cost(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path((_hash, id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let store = state.store.clone();
+    let cost_report = tokio::task::spawn_blocking(move || report::session_cost(&store, &id))
+        .await
+        .map_err(|e| ProxyError::Internal(e.into()))??;
+    match cost_report {
+        Some(c) => Ok(Json(c)),
+        None => Err(ProxyError::NotFound("session not found".into())),
+    }
+}
+
+pub async fn mgmt_session_last_turn(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    if let Some(s) = state.cache.get_by_storage_id(&id) {
+        return Ok(Json(json!({
+            "session_id": id,
+            "cost_usd": f64::from_bits(s.last_turn_cost_usd.load(Ordering::Relaxed)),
+            "cold_miss_usd": f64::from_bits(s.last_turn_cold_miss_usd.load(Ordering::Relaxed)),
+            "compacted": s.last_compacted.load(Ordering::Relaxed),
+            "turn_count": s.turn_count(),
+            "context_tokens": s.context_tokens(),
+        })));
+    }
+    let store = state.store.clone();
+    let turns = tokio::task::spawn_blocking(move || store.query_session_turns(&id, 1))
+        .await
+        .map_err(|e| ProxyError::Internal(e.into()))??;
+    match turns.first() {
+        Some(t) => Ok(Json(json!({
+            "session_id": t.session_id,
+            "cost_usd": t.cost_usd,
+            "cold_miss_usd": t.cold_miss_usd,
+            "compacted": t.compacted,
+            "model_used": t.model_used,
+            "input_tokens": t.input_tokens,
+            "cache_read_tokens": t.cache_read_tokens,
+            "output_tokens": t.output_tokens,
+        }))),
+        None => Err(ProxyError::NotFound("session not found".into())),
+    }
+}
+
+pub async fn mgmt_attribution(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path(hash): Path<String>,
+    Query(q): Query<AttributionQuery>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let since = match q.since.as_deref() {
+        Some(s) => parse_duration(s).map_err(|e| ProxyError::BadRequest(e.to_string()))?,
+        None => Duration::from_secs(5 * 3600),
+    };
+    let group_by = q.group_by.unwrap_or_else(|| "pause_bucket".to_string());
+    let now_ms = now_unix_ms();
+    let store = state.store.clone();
+
+    match group_by.as_str() {
+        "pause_bucket" => {
+            let rows = tokio::task::spawn_blocking(move || {
+                report::attribution_pause_bucket(&store, &hash, since, now_ms)
+            })
+            .await
+            .map_err(|e| ProxyError::Internal(e.into()))??;
+            let total_usd: f64 = rows.iter().map(|r| r.total_usd).sum();
+            let cold_miss_usd: f64 = rows.iter().map(|r| r.cold_miss_usd).sum();
+            let cold_miss_pct = if total_usd > 0.0 {
+                (cold_miss_usd / total_usd) * 100.0
+            } else {
+                0.0
+            };
+            Ok(Json(json!({
+                "group_by": "pause_bucket",
+                "rows": rows,
+                "total_usd": total_usd,
+                "cold_miss_usd": cold_miss_usd,
+                "cold_miss_pct": cold_miss_pct,
+            })))
+        }
+        "model" => {
+            let rows = tokio::task::spawn_blocking(move || {
+                report::attribution_by_model(&store, &hash, since, now_ms)
+            })
+            .await
+            .map_err(|e| ProxyError::Internal(e.into()))??;
+            Ok(Json(json!({ "group_by": "model", "rows": rows })))
+        }
+        "session" => {
+            let rows = tokio::task::spawn_blocking(move || {
+                report::attribution_by_session(&store, &hash, since, now_ms)
+            })
+            .await
+            .map_err(|e| ProxyError::Internal(e.into()))??;
+            Ok(Json(json!({ "group_by": "session", "rows": rows })))
+        }
+        other => Err(ProxyError::BadRequest(format!(
+            "unsupported group_by '{other}' (expected pause_bucket, model, or session)"
+        ))),
+    }
+}
+
+pub async fn mgmt_agents_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    Ok(Json(detect::detect_all(&cwd)))
+}
+
+pub async fn mgmt_ttl_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let cfg = state.config.load();
+    let reg = TtlRegistry::from_config(&cfg.cache_ttl);
+    let models: Vec<Value> = reg
+        .entries()
+        .into_iter()
+        .map(|(pat, dur)| json!({ "pattern": pat, "ttl": format_duration(dur), "seconds": dur.as_secs() }))
+        .collect();
+    Ok(Json(json!({
+        "enabled": reg.is_enabled(),
+        "default": format_duration(reg.default_ttl()),
+        "models": models,
+    })))
+}
+
+pub async fn mgmt_keepalive_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let cfg = state.config.load();
+    Ok(Json(json!({
+        "enabled": cfg.keepalive.enabled,
+        "window": cfg.keepalive.window,
+        "max_pings": cfg.keepalive.max_pings,
+        "min_session_tokens": cfg.keepalive.min_session_tokens,
+        "active": state.keepalive.active(),
+    })))
+}
+
+pub async fn mgmt_config_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Result<impl IntoResponse, ProxyError> {
+    check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    let cfg = state.config.load().redacted();
+    Ok(Json(cfg))
+}
+
+// ============================================================
+// Proxy endpoints
+// ============================================================
+
+pub async fn anthropic_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ProxyError> {
+    let base = state.config.load().providers.anthropic.base_url.clone();
+    let provider = Arc::new(AnthropicProvider::new(base));
+    handle_tracked_post(state, headers, body, provider, "/v1/messages", None).await
+}
+
+pub async fn openai_chat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ProxyError> {
+    let base = state.config.load().providers.openai.base_url.clone();
+    let provider = Arc::new(OpenAiProvider::new(base));
+    handle_tracked_post(state, headers, body, provider, "/v1/chat/completions", None).await
+}
+
+pub async fn openai_responses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ProxyError> {
+    let base = state.config.load().providers.openai.base_url.clone();
+    let provider = Arc::new(OpenAiProvider::new(base));
+    handle_tracked_post(state, headers, body, provider, "/v1/responses", None).await
+}
+
+pub async fn gemini_generate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model_action): Path<String>,
+    body: Bytes,
+) -> Result<Response, ProxyError> {
+    let base = state.config.load().providers.gemini.base_url.clone();
+    let provider = Arc::new(GeminiProvider::new(base));
+    let (model, is_stream) = if let Some(m) = model_action.strip_suffix(":streamGenerateContent") {
+        (m.to_string(), true)
+    } else if let Some(m) = model_action.strip_suffix(":generateContent") {
+        (m.to_string(), false)
+    } else {
+        return Err(ProxyError::BadRequest(format!(
+            "unsupported Gemini model action '{model_action}'"
+        )));
+    };
+    let path = if is_stream {
+        format!("/v1beta/models/{model_action}?alt=sse")
+    } else {
+        format!("/v1beta/models/{model_action}")
+    };
+    handle_tracked_post(
+        state,
+        headers,
+        body,
+        provider,
+        &path,
+        Some((model, is_stream)),
+    )
+    .await
+}
+
+pub async fn proxy_embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ProxyError> {
+    let cfg = state.config.load();
+    let provider = OpenAiProvider::new(cfg.providers.openai.base_url.clone());
+    let url = provider.endpoint_for("/v1/embeddings");
+    passthrough_request(
+        &state.client,
+        reqwest::Method::POST,
+        &url,
+        &headers,
+        Some(body),
+    )
+    .await
+}
+
+pub async fn proxy_models_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ProxyError> {
+    let cfg = state.config.load();
+    let is_anthropic =
+        headers.contains_key("x-api-key") || headers.contains_key("anthropic-version");
+    let url = if is_anthropic {
+        AnthropicProvider::new(cfg.providers.anthropic.base_url.clone()).endpoint_for("/v1/models")
+    } else {
+        OpenAiProvider::new(cfg.providers.openai.base_url.clone()).endpoint_for("/v1/models")
+    };
+    passthrough_request(&state.client, reqwest::Method::GET, &url, &headers, None).await
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
+    matches!(
+        header_str(headers, name)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+async fn handle_tracked_post(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    provider: Arc<dyn Provider>,
+    endpoint_path: &str,
+    gemini_override: Option<(String, bool)>,
+) -> Result<Response, ProxyError> {
+    let now_nanos = now_unix_nanos();
+    let now_ms = (now_nanos / 1_000_000) as i64;
+
+    // 1. Project & agent resolution
+    let (proj_hash, proj_path) = resolve_project(header_str(&headers, X_EMBER_PROJECT));
+    let agent = header_str(&headers, X_EMBER_AGENT)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    // 2. Parse body once (JSON Value) for model, conversation derivation, compaction, streaming flag
+    let parsed_body: Value =
+        serde_json::from_slice(&body).unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+
+    let (raw_model, force_stream) = if let Some((gm, gs)) = &gemini_override {
+        (gm.clone(), Some(*gs))
+    } else {
+        let m = parsed_body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        (m, None)
+    };
+    let req_had_prefix = raw_model.contains('/');
+    let requested_model = normalize_model_name(&raw_model, provider.name());
+    let is_streaming = force_stream.unwrap_or_else(|| {
+        parsed_body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    });
+
+    // 3. Derive conversation_id & build SessionKey
+    let conv_id = derive::resolve_conversation_id(
+        header_str(&headers, X_EMBER_SESSION),
+        &proj_hash,
+        &agent,
+        &parsed_body,
+    );
+    let key = SessionKey::new(&proj_hash, &agent, &conv_id);
+    let session_id = key.to_storage_id();
+
+    // Cancel any active keepalive immediately when a new user request arrives.
+    state.keepalive.cancel(&session_id);
+
+    // 4. Load session from DashMap (or SQLite once on miss)
+    let (session, existed) = state.cache.get_or_load(&key, &state.store).await;
+    let pause_seconds = if existed && session.turn_count() > 0 {
+        let gap_nanos = now_nanos.saturating_sub(session.last_turn_at_nanos());
+        Some(gap_nanos as f64 / 1e9)
+    } else {
+        None
+    };
+
+    // 5. Resolve 6-layer config (cached by project_dir, agent, model)
+    let cfg = state.config.resolve(&proj_path, &agent, &requested_model);
+    let ttl_registry = TtlRegistry::from_config(&cfg.cache_ttl);
+
+    // 6. Pure cache-aware routing decision
+    let no_route = header_truthy(&headers, X_EMBER_NO_ROUTE);
+    let decision = if no_route {
+        RouteDecision::PassThrough {
+            reason: "no_route_header",
+        }
+    } else if existed {
+        router::decide(
+            &cfg.routing,
+            &ttl_registry,
+            Some(&session),
+            &requested_model,
+            now_nanos,
+        )
+    } else {
+        router::decide(
+            &cfg.routing,
+            &ttl_registry,
+            None,
+            &requested_model,
+            now_nanos,
+        )
+    };
+
+    let model_used = decision.model_to_use(&requested_model).to_string();
+    let provider_used_name = infer_provider(&model_used).to_string();
+    let mut outbound_body: Bytes = body;
+    let mut modified_json: Option<Value> = None;
+
+    // 7. Rewrite model field if routing switched models
+    if model_used != requested_model {
+        let mut json_body = parsed_body.clone();
+        if let Some(obj) = json_body.as_object_mut() {
+            let wire_model = if req_had_prefix {
+                model_used.clone()
+            } else {
+                strip_provider_prefix(&model_used).to_string()
+            };
+            obj.insert("model".to_string(), Value::String(wire_model));
+        }
+        modified_json = Some(json_body);
+    }
+
+    // 8. Compaction check (opt-in, bypassable via X-Ember-No-Compact)
+    let no_compact = header_truthy(&headers, X_EMBER_NO_COMPACT);
+    let est_tokens = compaction::estimate_request_tokens(&parsed_body);
+    let mut compacted = false;
+    let mut compaction_cost_usd = 0.0;
+    if !no_compact && compaction::should_compact(&cfg.compaction, session.turn_count(), est_tokens)
+    {
+        let target_json = modified_json.as_ref().unwrap_or(&parsed_body);
+        if let Some(outcome) = compaction::compact_request(
+            &state.client,
+            &cfg,
+            target_json,
+            header_str(&headers, "authorization"),
+            header_str(&headers, "x-api-key").or_else(|| header_str(&headers, "x-goog-api-key")),
+        )
+        .await
+        {
+            compacted = true;
+            compaction_cost_usd = outcome.cost_usd;
+            outbound_body = Bytes::from(outcome.new_body);
+            modified_json = None;
+            session.add_cost(outcome.cost_usd, 0.0);
+            state
+                .write_behind
+                .push(StoreWrite::InsertCompaction(CompactionRecord {
+                    session_id: session_id.clone(),
+                    ts: now_ms,
+                    tokens_before: outcome.tokens_before as i64,
+                    tokens_after: outcome.tokens_after as i64,
+                    cost_usd: outcome.cost_usd,
+                }));
+        }
+    }
+
+    if let Some(mj) = modified_json {
+        if let Ok(vec) = serde_json::to_vec(&mj) {
+            outbound_body = Bytes::from(vec);
+        }
+    }
+
+    // Save prompt prefix for Anthropic keepalive.
+    if let Some(sys) = parsed_body.get("system") {
+        *session.last_system_prompt.write() = Some(sys.clone());
+    }
+    if let Some(msgs) = parsed_body.get("messages").and_then(|v| v.as_array()) {
+        if let Some(first_user) = msgs
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        {
+            *session.last_first_user_msg.write() = Some(first_user.clone());
+        }
+    }
+
+    // 9. Determine upstream URL (for Gemini, rewrite URL if model changed)
+    let url = if gemini_override.is_some() {
+        let bare = strip_provider_prefix(&model_used);
+        let action = if is_streaming {
+            "streamGenerateContent?alt=sse"
+        } else {
+            "generateContent"
+        };
+        format!(
+            "{}/v1beta/models/{bare}:{action}",
+            provider.base_url().trim_end_matches('/')
+        )
+    } else {
+        provider.endpoint_for(endpoint_path)
+    };
+
+    // 10. Forward request verbatim headers (never log secrets)
+    let mut req = state.client.post(&url);
+    req = copy_passthrough_headers(req, &headers);
+    let upstream = req.body(outbound_body).send().await?;
+    let status = upstream.status();
+    let content_type = upstream.headers().get("content-type").cloned();
+    let upstream_is_sse = content_type
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("text/event-stream"))
+        .unwrap_or(false);
+
+    // Ensure project record exists in DB (async write-behind, never blocks hot path).
+    state.write_behind.push(StoreWrite::UpsertProject {
+        hash: proj_hash.clone(),
+        path: proj_path.clone(),
+        name: cfg.project.name.clone(),
+        ts_ms: now_ms,
+    });
+
+    let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
+    let no_keepalive = header_truthy(&headers, X_EMBER_NO_KEEPALIVE);
+    let auth_header = header_str(&headers, "authorization").map(String::from);
+    let api_key_header = header_str(&headers, "x-api-key").map(String::from);
+
+    if upstream_is_sse || is_streaming {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(64);
+        let upstream_stream = upstream.bytes_stream();
+        let state_bg = state.clone();
+        let session_bg = Arc::clone(&session);
+        let provider_bg = Arc::clone(&provider);
+        let cfg_bg = Arc::clone(&cfg);
+        let proj_hash_bg = proj_hash.clone();
+        let agent_bg = agent.clone();
+        let session_id_bg = session_id.clone();
+        let req_model_bg = requested_model.clone();
+        let used_model_bg = model_used.clone();
+        let prov_name_bg = provider_used_name.clone();
+        let dec_str = decision.as_decision_str().to_string();
+        let pred_str = decision.prediction_str().to_string();
+
+        tokio::spawn(async move {
+            let tx_clone = tx.clone();
+            let usage = sse::forward_sse(
+                upstream_stream,
+                move |chunk| {
+                    tx_clone.try_send(Ok(chunk)).map_err(|_| {
+                        axum::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "client disconnected",
+                        ))
+                    })
+                },
+                provider_bg.as_ref(),
+            )
+            .await;
+            drop(tx);
+
+            let finalize_nanos = now_unix_nanos();
+            finalize_turn(
+                &state_bg,
+                &session_bg,
+                &cfg_bg,
+                &proj_hash_bg,
+                &agent_bg,
+                &session_id_bg,
+                &req_model_bg,
+                &used_model_bg,
+                &prov_name_bg,
+                pause_seconds,
+                usage,
+                &dec_str,
+                &pred_str,
+                compacted,
+                compaction_cost_usd,
+                finalize_nanos,
+                ttl_nanos,
+                no_keepalive,
+                auth_header,
+                api_key_header,
+            );
+        });
+
+        let mut resp = Response::builder().status(status);
+        if let Some(ct) = content_type {
+            resp = resp.header("content-type", ct);
+        } else {
+            resp = resp.header("content-type", "text/event-stream");
+        }
+        resp = apply_ember_headers(
+            resp,
+            &session_id,
+            &proj_hash,
+            decision.prediction_str(),
+            decision.as_decision_str(),
+            &model_used,
+            compacted,
+            None,
+        );
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        resp.body(Body::from_stream(stream))
+            .map_err(|e| ProxyError::Internal(e.into()))
+    } else {
+        let resp_bytes = upstream.bytes().await?;
+        let parsed_usage = serde_json::from_slice::<Value>(&resp_bytes)
+            .ok()
+            .and_then(|j| provider.parse_usage(&j))
+            .unwrap_or_default();
+
+        let finalize_nanos = now_unix_nanos();
+        let turn_cost = finalize_turn(
+            &state,
+            &session,
+            &cfg,
+            &proj_hash,
+            &agent,
+            &session_id,
+            &requested_model,
+            &model_used,
+            &provider_used_name,
+            pause_seconds,
+            parsed_usage,
+            decision.as_decision_str(),
+            decision.prediction_str(),
+            compacted,
+            compaction_cost_usd,
+            finalize_nanos,
+            ttl_nanos,
+            no_keepalive,
+            auth_header,
+            api_key_header,
+        );
+
+        let mut resp = Response::builder().status(status);
+        if let Some(ct) = content_type {
+            resp = resp.header("content-type", ct);
+        }
+        resp = apply_ember_headers(
+            resp,
+            &session_id,
+            &proj_hash,
+            decision.prediction_str(),
+            decision.as_decision_str(),
+            &model_used,
+            compacted,
+            Some((
+                turn_cost.total_usd + compaction_cost_usd,
+                turn_cost.cold_miss_usd,
+            )),
+        );
+        resp.body(Body::from(resp_bytes))
+            .map_err(|e| ProxyError::Internal(e.into()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn(
+    state: &AppState,
+    session: &Arc<crate::session::state::CachedSession>,
+    cfg: &Arc<crate::config::Config>,
+    proj_hash: &str,
+    agent: &str,
+    session_id: &str,
+    model_requested: &str,
+    model_used: &str,
+    provider_name: &str,
+    pause_seconds: Option<f64>,
+    usage: Usage,
+    route_decision: &str,
+    cache_prediction: &str,
+    compacted: bool,
+    _compaction_cost_usd: f64,
+    now_nanos: u64,
+    ttl_nanos: u64,
+    no_keepalive: bool,
+    auth_header: Option<String>,
+    api_key_header: Option<String>,
+) -> cost::TurnCost {
+    let pricing = cost::lookup_pricing(&cfg.pricing, model_used).unwrap_or(cost::ModelPricing {
+        input: 0.0,
+        cache_read: 0.0,
+        cache_create: 0.0,
+        output: 0.0,
+    });
+    let turn_cost = cost::compute(usage, &pricing);
+    let ctx_tokens = usage.total_context_tokens();
+
+    session.record_turn(
+        now_nanos,
+        model_used,
+        provider_name,
+        ctx_tokens,
+        turn_cost.total_usd,
+        turn_cost.cold_miss_usd,
+        ttl_nanos,
+        compacted,
+    );
+
+    let ts_ms = (now_nanos / 1_000_000) as i64;
+    state
+        .write_behind
+        .push(StoreWrite::UpsertSession(session.snapshot()));
+    state.write_behind.push(StoreWrite::InsertTurn(TurnRecord {
+        session_id: session_id.to_string(),
+        project_hash: proj_hash.to_string(),
+        agent: agent.to_string(),
+        ts: ts_ms,
+        model_requested: model_requested.to_string(),
+        model_used: model_used.to_string(),
+        provider: provider_name.to_string(),
+        pause_seconds,
+        input_tokens: usage.input_tokens as i64,
+        cache_read_tokens: usage.cache_read_tokens as i64,
+        cache_create_tokens: usage.cache_create_tokens as i64,
+        output_tokens: usage.output_tokens as i64,
+        cost_usd: turn_cost.total_usd,
+        cold_miss_usd: turn_cost.cold_miss_usd,
+        route_decision: route_decision.to_string(),
+        cache_prediction: cache_prediction.to_string(),
+        compacted,
+    }));
+
+    if !no_keepalive && provider_name == "anthropic" {
+        let sys = session.last_system_prompt.read().clone();
+        let first_user = session.last_first_user_msg.read().clone();
+        state.keepalive.schedule(
+            session_id.to_string(),
+            model_used.to_string(),
+            ctx_tokens,
+            sys,
+            first_user,
+            auth_header,
+            api_key_header,
+            Arc::clone(cfg),
+            state.client.clone(),
+            state.write_behind.clone(),
+        );
+    }
+
+    turn_cost
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_ember_headers(
+    mut resp: axum::http::response::Builder,
+    session_id: &str,
+    proj_hash: &str,
+    prediction: &str,
+    route_decision: &str,
+    model: &str,
+    compacted: bool,
+    costs: Option<(f64, f64)>,
+) -> axum::http::response::Builder {
+    if let Ok(v) = HeaderValue::from_str(session_id) {
+        resp = resp.header(X_EMBER_SESSION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(proj_hash) {
+        resp = resp.header(X_EMBER_PROJECT_HASH, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(prediction) {
+        resp = resp.header(X_EMBER_PREDICTION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(route_decision) {
+        resp = resp.header(X_EMBER_ROUTE_DECISION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(model) {
+        resp = resp.header(X_EMBER_MODEL, v);
+    }
+    resp = resp.header(X_EMBER_COMPACTED, if compacted { "true" } else { "false" });
+    if let Some((total, cold_miss)) = costs {
+        if let Ok(v) = HeaderValue::from_str(&format!("{total:.6}")) {
+            resp = resp.header(X_EMBER_COST_USD, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&format!("{cold_miss:.6}")) {
+            resp = resp.header(X_EMBER_COLD_MISS_USD, v);
+        }
+    }
+    resp
+}
+
+fn copy_passthrough_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    for (name, val) in headers.iter() {
+        let lower = name.as_str();
+        if lower == "authorization"
+            || lower == "content-type"
+            || lower == "x-api-key"
+            || lower == "x-goog-api-key"
+            || lower.starts_with("anthropic-")
+            || lower.starts_with("openai-")
+        {
+            req = req.header(name, val);
+        }
+    }
+    req
+}
+
+async fn passthrough_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    headers: &HeaderMap,
+    body: Option<Bytes>,
+) -> Result<Response, ProxyError> {
+    let mut req = client.request(method, url);
+    req = copy_passthrough_headers(req, headers);
+    if let Some(b) = body {
+        req = req.body(b);
+    }
+    let upstream = req.send().await?;
+    let status = upstream.status();
+    let content_type = upstream.headers().get("content-type").cloned();
+    let stream = upstream.bytes_stream();
+    let mut resp = Response::builder().status(status);
+    if let Some(ct) = content_type {
+        resp = resp.header("content-type", ct);
+    }
+    resp.body(Body::from_stream(stream))
+        .map_err(|e| ProxyError::Internal(e.into()))
+}

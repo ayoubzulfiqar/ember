@@ -1,0 +1,779 @@
+use crate::session::state::{
+    CompactionRecord, KeepaliveRecord, ProjectRecord, SessionSnapshot, TurnRecord,
+};
+use crate::session::write_behind::StoreWrite;
+use anyhow::{Context, Result};
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const MIGRATION_001: &str = include_str!("../../migrations/001_init.sql");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PauseBucketRow {
+    pub bucket: String,
+    pub model_used: String,
+    pub turns: i64,
+    pub total_usd: f64,
+    pub cold_miss_usd: f64,
+    pub miss_count: i64,
+    pub miss_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelAttributionRow {
+    pub model_used: String,
+    pub turns: i64,
+    pub total_usd: f64,
+    pub cold_miss_usd: f64,
+    pub miss_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionAttributionRow {
+    pub session_id: String,
+    pub agent: String,
+    pub turns: i64,
+    pub total_usd: f64,
+    pub cold_miss_usd: f64,
+    pub last_turn_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionCostBreakdown {
+    pub session_id: String,
+    pub turn_count: i64,
+    pub total_usd: f64,
+    pub cold_miss_usd: f64,
+    pub cold_miss_pct: f64,
+    pub compaction_cost_usd: f64,
+    pub keepalive_cost_usd: f64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_create_tokens: i64,
+    pub output_tokens: i64,
+    pub breakdown: CostBreakdownDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostBreakdownDetail {
+    pub fresh: i64,
+    pub cache_read: i64,
+    pub cache_create: i64,
+    pub output: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtlBucketStat {
+    pub model_used: String,
+    pub bucket_label: String,
+    pub upper_bound_secs: u64,
+    pub turns: i64,
+    pub miss_count: i64,
+    pub miss_pct: f64,
+}
+
+#[derive(Clone)]
+pub struct SqliteStore {
+    pool: Pool<SqliteConnectionManager>,
+}
+
+impl SqliteStore {
+    pub fn new(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create storage directory {}", parent.display())
+                })?;
+            }
+        }
+        let manager = SqliteConnectionManager::file(path).with_init(|conn| {
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+        });
+        let pool = Pool::builder()
+            .max_size(4)
+            .min_idle(Some(1))
+            .build(manager)
+            .with_context(|| format!("failed to open SQLite pool at {}", path.display()))?;
+        let store = Self { pool };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        let manager = SqliteConnectionManager::memory()
+            .with_init(|conn| conn.execute_batch("PRAGMA foreign_keys = ON;"));
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(manager)
+            .context("failed to open in-memory SQLite pool")?;
+        let store = Self { pool };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn pool(&self) -> &Pool<SqliteConnectionManager> {
+        &self.pool
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self
+            .pool
+            .get()
+            .context("failed to acquire SQLite connection")?;
+        conn.execute_batch(MIGRATION_001)
+            .context("failed to run migration 001_init.sql")?;
+        Ok(())
+    }
+
+    /// Apply a batch of write-behind items in a single SQLite transaction.
+    pub fn apply_writes_batch(&self, items: &[StoreWrite]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        for item in items {
+            match item {
+                StoreWrite::UpsertProject {
+                    hash,
+                    path,
+                    name,
+                    ts_ms,
+                } => {
+                    tx.execute(
+                        "INSERT INTO projects (hash, path, name, created_at, last_seen_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)
+                         ON CONFLICT(hash) DO UPDATE SET
+                           last_seen_at = MAX(projects.last_seen_at, excluded.last_seen_at),
+                           name = COALESCE(excluded.name, projects.name)",
+                        params![hash, path.to_string_lossy(), name, ts_ms],
+                    )?;
+                }
+                StoreWrite::UpsertSession(s) => {
+                    tx.execute(
+                        "INSERT INTO sessions (
+                            id, project_hash, agent, conversation_id, created_at, last_turn_at,
+                            last_model, last_provider, context_tokens, turn_count,
+                            total_cost_usd, cold_miss_usd, warm_model, warm_until_unix, status
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                         ON CONFLICT(id) DO UPDATE SET
+                            last_turn_at = excluded.last_turn_at,
+                            last_model = excluded.last_model,
+                            last_provider = excluded.last_provider,
+                            context_tokens = excluded.context_tokens,
+                            turn_count = excluded.turn_count,
+                            total_cost_usd = excluded.total_cost_usd,
+                            cold_miss_usd = excluded.cold_miss_usd,
+                            warm_model = excluded.warm_model,
+                            warm_until_unix = excluded.warm_until_unix,
+                            status = excluded.status",
+                        params![
+                            s.id,
+                            s.project_hash,
+                            s.agent,
+                            s.conversation_id,
+                            s.created_at,
+                            s.last_turn_at,
+                            s.last_model,
+                            s.last_provider,
+                            s.context_tokens,
+                            s.turn_count,
+                            s.total_cost_usd,
+                            s.cold_miss_usd,
+                            s.warm_model,
+                            s.warm_until_unix,
+                            s.status,
+                        ],
+                    )?;
+                }
+                StoreWrite::InsertTurn(t) => {
+                    tx.execute(
+                        "INSERT INTO turns (
+                            session_id, project_hash, agent, ts, model_requested, model_used,
+                            provider, pause_seconds, input_tokens, cache_read_tokens,
+                            cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
+                            route_decision, cache_prediction, compacted
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                        params![
+                            t.session_id,
+                            t.project_hash,
+                            t.agent,
+                            t.ts,
+                            t.model_requested,
+                            t.model_used,
+                            t.provider,
+                            t.pause_seconds,
+                            t.input_tokens,
+                            t.cache_read_tokens,
+                            t.cache_create_tokens,
+                            t.output_tokens,
+                            t.cost_usd,
+                            t.cold_miss_usd,
+                            t.route_decision,
+                            t.cache_prediction,
+                            if t.compacted { 1i64 } else { 0i64 },
+                        ],
+                    )?;
+                }
+                StoreWrite::InsertCompaction(c) => {
+                    tx.execute(
+                        "INSERT INTO compactions (session_id, ts, tokens_before, tokens_after, cost_usd)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![c.session_id, c.ts, c.tokens_before, c.tokens_after, c.cost_usd],
+                    )?;
+                }
+                StoreWrite::InsertKeepalive(k) => {
+                    tx.execute(
+                        "INSERT INTO keepalives (session_id, ts, model, cost_usd, hit)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![k.session_id, k.ts, k.model, k.cost_usd, k.hit],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_project(
+        &self,
+        hash: &str,
+        path: &Path,
+        name: Option<&str>,
+        ts_ms: i64,
+    ) -> Result<()> {
+        self.apply_writes_batch(&[StoreWrite::UpsertProject {
+            hash: hash.to_string(),
+            path: path.to_path_buf(),
+            name: name.map(String::from),
+            ts_ms,
+        }])
+    }
+
+    pub fn insert_session(&self, s: &SessionSnapshot) -> Result<()> {
+        self.apply_writes_batch(&[StoreWrite::UpsertSession(s.clone())])
+    }
+
+    pub fn update_session(&self, s: &SessionSnapshot) -> Result<()> {
+        self.apply_writes_batch(&[StoreWrite::UpsertSession(s.clone())])
+    }
+
+    pub fn insert_turns_batch(&self, turns: Vec<TurnRecord>) -> Result<()> {
+        let writes: Vec<StoreWrite> = turns.into_iter().map(StoreWrite::InsertTurn).collect();
+        self.apply_writes_batch(&writes)
+    }
+
+    pub fn insert_compaction(&self, c: &CompactionRecord) -> Result<()> {
+        self.apply_writes_batch(&[StoreWrite::InsertCompaction(c.clone())])
+    }
+
+    pub fn insert_keepalive(&self, k: &KeepaliveRecord) -> Result<()> {
+        self.apply_writes_batch(&[StoreWrite::InsertKeepalive(k.clone())])
+    }
+
+    pub fn load_session(&self, id: &str) -> Result<Option<SessionSnapshot>> {
+        let conn = self.pool.get()?;
+        let row = conn
+            .query_row(
+                "SELECT id, project_hash, agent, conversation_id, created_at, last_turn_at,
+                        last_model, last_provider, context_tokens, turn_count,
+                        total_cost_usd, cold_miss_usd, warm_model, warm_until_unix, status
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn load_recent_sessions(
+        &self,
+        since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<SessionSnapshot>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_hash, agent, conversation_id, created_at, last_turn_at,
+                    last_model, last_provider, context_tokens, turn_count,
+                    total_cost_usd, cold_miss_usd, warm_model, warm_until_unix, status
+             FROM sessions
+             WHERE last_turn_at >= ?1
+             ORDER BY last_turn_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ms, limit as i64], row_to_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<bool> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM turns WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM compactions WHERE session_id = ?1", params![id])?;
+        tx.execute("DELETE FROM keepalives WHERE session_id = ?1", params![id])?;
+        let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn query_projects(&self) -> Result<Vec<ProjectRecord>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.hash, p.path, p.name, p.created_at, p.last_seen_at,
+                    COUNT(s.id) AS session_count,
+                    COALESCE(SUM(s.total_cost_usd), 0.0) AS total_usd
+             FROM projects p
+             LEFT JOIN sessions s ON s.project_hash = p.hash
+             GROUP BY p.hash
+             ORDER BY p.last_seen_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProjectRecord {
+                    hash: r.get(0)?,
+                    path: r.get(1)?,
+                    name: r.get(2)?,
+                    created_at: r.get(3)?,
+                    last_seen_at: r.get(4)?,
+                    session_count: r.get(5)?,
+                    total_usd: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_project(&self, hash: &str) -> Result<Option<ProjectRecord>> {
+        let conn = self.pool.get()?;
+        let row = conn
+            .query_row(
+                "SELECT p.hash, p.path, p.name, p.created_at, p.last_seen_at,
+                        COUNT(s.id) AS session_count,
+                        COALESCE(SUM(s.total_cost_usd), 0.0) AS total_usd
+                 FROM projects p
+                 LEFT JOIN sessions s ON s.project_hash = p.hash
+                 WHERE p.hash = ?1
+                 GROUP BY p.hash",
+                params![hash],
+                |r| {
+                    Ok(ProjectRecord {
+                        hash: r.get(0)?,
+                        path: r.get(1)?,
+                        name: r.get(2)?,
+                        created_at: r.get(3)?,
+                        last_seen_at: r.get(4)?,
+                        session_count: r.get(5)?,
+                        total_usd: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn query_sessions(
+        &self,
+        project_hash: Option<&str>,
+        agent: Option<&str>,
+        since_ms: Option<i64>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SessionSnapshot>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_hash, agent, conversation_id, created_at, last_turn_at,
+                    last_model, last_provider, context_tokens, turn_count,
+                    total_cost_usd, cold_miss_usd, warm_model, warm_until_unix, status
+             FROM sessions
+             WHERE (?1 IS NULL OR project_hash = ?1)
+               AND (?2 IS NULL OR agent = ?2)
+               AND (?3 IS NULL OR last_turn_at >= ?3)
+             ORDER BY last_turn_at DESC
+             LIMIT ?4 OFFSET ?5",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![project_hash, agent, since_ms, limit, offset],
+                row_to_session,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_session_turns(&self, session_id: &str, limit: i64) -> Result<Vec<TurnRecord>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, project_hash, agent, ts, model_requested, model_used,
+                    provider, pause_seconds, input_tokens, cache_read_tokens,
+                    cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
+                    route_decision, cache_prediction, compacted
+             FROM turns
+             WHERE session_id = ?1
+             ORDER BY ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, limit], |r| {
+                Ok(TurnRecord {
+                    session_id: r.get(0)?,
+                    project_hash: r.get(1)?,
+                    agent: r.get(2)?,
+                    ts: r.get(3)?,
+                    model_requested: r.get(4)?,
+                    model_used: r.get(5)?,
+                    provider: r.get(6)?,
+                    pause_seconds: r.get(7)?,
+                    input_tokens: r.get(8)?,
+                    cache_read_tokens: r.get(9)?,
+                    cache_create_tokens: r.get(10)?,
+                    output_tokens: r.get(11)?,
+                    cost_usd: r.get(12)?,
+                    cold_miss_usd: r.get(13)?,
+                    route_decision: r.get(14)?,
+                    cache_prediction: r.get(15)?,
+                    compacted: r.get::<_, i64>(16)? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_session_compactions(&self, session_id: &str) -> Result<Vec<CompactionRecord>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, ts, tokens_before, tokens_after, cost_usd
+             FROM compactions
+             WHERE session_id = ?1
+             ORDER BY ts ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id], |r| {
+                Ok(CompactionRecord {
+                    session_id: r.get(0)?,
+                    ts: r.get(1)?,
+                    tokens_before: r.get(2)?,
+                    tokens_after: r.get(3)?,
+                    cost_usd: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_session_keepalives(&self, session_id: &str) -> Result<Vec<KeepaliveRecord>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT session_id, ts, model, cost_usd, hit
+             FROM keepalives
+             WHERE session_id = ?1
+             ORDER BY ts DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id], |r| {
+                Ok(KeepaliveRecord {
+                    session_id: r.get(0)?,
+                    ts: r.get(1)?,
+                    model: r.get(2)?,
+                    cost_usd: r.get(3)?,
+                    hit: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_session_cost(&self, session_id: &str) -> Result<Option<SessionCostBreakdown>> {
+        let conn = self.pool.get()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+
+        let (turn_count, total_usd, cold_miss_usd, input_t, cr_t, cc_t, out_t): (
+            i64,
+            f64,
+            f64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(cold_miss_usd), 0.0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_create_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0)
+             FROM turns WHERE session_id = ?1",
+            params![session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+
+        let compaction_cost_usd: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM compactions WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+
+        let keepalive_cost_usd: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM keepalives WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+
+        let grand_total = total_usd + compaction_cost_usd + keepalive_cost_usd;
+        let cold_miss_pct = if grand_total > 0.0 {
+            (cold_miss_usd / grand_total) * 100.0
+        } else {
+            0.0
+        };
+
+        Ok(Some(SessionCostBreakdown {
+            session_id: session_id.to_string(),
+            turn_count,
+            total_usd: grand_total,
+            cold_miss_usd,
+            cold_miss_pct,
+            compaction_cost_usd,
+            keepalive_cost_usd,
+            input_tokens: input_t,
+            cache_read_tokens: cr_t,
+            cache_create_tokens: cc_t,
+            output_tokens: out_t,
+            breakdown: CostBreakdownDetail {
+                fresh: input_t,
+                cache_read: cr_t,
+                cache_create: cc_t,
+                output: out_t,
+            },
+        }))
+    }
+
+    pub fn query_attribution_pause_bucket(
+        &self,
+        project_hash: &str,
+        since_ms: i64,
+    ) -> Result<Vec<PauseBucketRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                CASE
+                    WHEN COALESCE(pause_seconds, 0) < 60 THEN '0-60s'
+                    WHEN pause_seconds < 120 THEN '60-120s'
+                    WHEN pause_seconds < 180 THEN '120-180s'
+                    WHEN pause_seconds < 300 THEN '180-300s'
+                    WHEN pause_seconds < 600 THEN '300-600s'
+                    ELSE '600s+'
+                END AS bucket,
+                model_used,
+                COUNT(*) AS turns,
+                COALESCE(SUM(cost_usd), 0.0) AS total_usd,
+                COALESCE(SUM(cold_miss_usd), 0.0) AS cold_miss_usd,
+                SUM(CASE WHEN cache_read_tokens = 0 AND input_tokens > 1000 THEN 1 ELSE 0 END) AS miss_count
+            FROM turns
+            WHERE project_hash = ?1 AND ts >= ?2
+            GROUP BY bucket, model_used
+            ORDER BY
+                CASE bucket
+                    WHEN '0-60s' THEN 1
+                    WHEN '60-120s' THEN 2
+                    WHEN '120-180s' THEN 3
+                    WHEN '180-300s' THEN 4
+                    WHEN '300-600s' THEN 5
+                    ELSE 6
+                END,
+                model_used",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, since_ms], |r| {
+                let turns: i64 = r.get(2)?;
+                let miss_count: i64 = r.get(5)?;
+                let miss_pct = if turns > 0 {
+                    (miss_count as f64 / turns as f64) * 100.0
+                } else {
+                    0.0
+                };
+                Ok(PauseBucketRow {
+                    bucket: r.get(0)?,
+                    model_used: r.get(1)?,
+                    turns,
+                    total_usd: r.get(3)?,
+                    cold_miss_usd: r.get(4)?,
+                    miss_count,
+                    miss_pct,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_attribution_by_model(
+        &self,
+        project_hash: &str,
+        since_ms: i64,
+    ) -> Result<Vec<ModelAttributionRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                model_used,
+                COUNT(*) AS turns,
+                COALESCE(SUM(cost_usd), 0.0) AS total_usd,
+                COALESCE(SUM(cold_miss_usd), 0.0) AS cold_miss_usd,
+                SUM(CASE WHEN cache_read_tokens = 0 AND input_tokens > 1000 THEN 1 ELSE 0 END) AS miss_count
+            FROM turns
+            WHERE project_hash = ?1 AND ts >= ?2
+            GROUP BY model_used
+            ORDER BY total_usd DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, since_ms], |r| {
+                let turns: i64 = r.get(1)?;
+                let miss_count: i64 = r.get(4)?;
+                let miss_pct = if turns > 0 {
+                    (miss_count as f64 / turns as f64) * 100.0
+                } else {
+                    0.0
+                };
+                Ok(ModelAttributionRow {
+                    model_used: r.get(0)?,
+                    turns,
+                    total_usd: r.get(2)?,
+                    cold_miss_usd: r.get(3)?,
+                    miss_pct,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_attribution_by_session(
+        &self,
+        project_hash: &str,
+        since_ms: i64,
+    ) -> Result<Vec<SessionAttributionRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                session_id,
+                agent,
+                COUNT(*) AS turns,
+                COALESCE(SUM(cost_usd), 0.0) AS total_usd,
+                COALESCE(SUM(cold_miss_usd), 0.0) AS cold_miss_usd,
+                MAX(ts) AS last_turn_at
+            FROM turns
+            WHERE project_hash = ?1 AND ts >= ?2
+            GROUP BY session_id, agent
+            ORDER BY total_usd DESC
+            LIMIT 50",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, since_ms], |r| {
+                Ok(SessionAttributionRow {
+                    session_id: r.get(0)?,
+                    agent: r.get(1)?,
+                    turns: r.get(2)?,
+                    total_usd: r.get(3)?,
+                    cold_miss_usd: r.get(4)?,
+                    last_turn_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_ttl_stats(&self, project_hash: &str, since_ms: i64) -> Result<Vec<TtlBucketStat>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                model_used,
+                CASE
+                    WHEN pause_seconds < 30 THEN '0-30s'
+                    WHEN pause_seconds < 60 THEN '30-60s'
+                    WHEN pause_seconds < 90 THEN '60-90s'
+                    WHEN pause_seconds < 120 THEN '90-120s'
+                    WHEN pause_seconds < 180 THEN '120-180s'
+                    WHEN pause_seconds < 300 THEN '180-300s'
+                    WHEN pause_seconds < 600 THEN '300-600s'
+                    ELSE '600s+'
+                END AS bucket_label,
+                CASE
+                    WHEN pause_seconds < 30 THEN 30
+                    WHEN pause_seconds < 60 THEN 60
+                    WHEN pause_seconds < 90 THEN 90
+                    WHEN pause_seconds < 120 THEN 120
+                    WHEN pause_seconds < 180 THEN 180
+                    WHEN pause_seconds < 300 THEN 300
+                    WHEN pause_seconds < 600 THEN 600
+                    ELSE 900
+                END AS upper_bound,
+                COUNT(*) AS turns,
+                SUM(CASE WHEN cache_read_tokens = 0 AND input_tokens > 1000 THEN 1 ELSE 0 END) AS miss_count
+            FROM turns
+            WHERE project_hash = ?1 AND ts >= ?2 AND pause_seconds IS NOT NULL
+            GROUP BY model_used, bucket_label, upper_bound
+            ORDER BY model_used, upper_bound",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, since_ms], |r| {
+                let turns: i64 = r.get(3)?;
+                let miss_count: i64 = r.get(4)?;
+                let miss_pct = if turns > 0 {
+                    (miss_count as f64 / turns as f64) * 100.0
+                } else {
+                    0.0
+                };
+                Ok(TtlBucketStat {
+                    model_used: r.get(0)?,
+                    bucket_label: r.get(1)?,
+                    upper_bound_secs: r.get::<_, i64>(2)? as u64,
+                    turns,
+                    miss_count,
+                    miss_pct,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSnapshot> {
+    Ok(SessionSnapshot {
+        id: r.get(0)?,
+        project_hash: r.get(1)?,
+        agent: r.get(2)?,
+        conversation_id: r.get(3)?,
+        created_at: r.get(4)?,
+        last_turn_at: r.get(5)?,
+        last_model: r.get(6)?,
+        last_provider: r.get(7)?,
+        context_tokens: r.get(8)?,
+        turn_count: r.get(9)?,
+        total_cost_usd: r.get(10)?,
+        cold_miss_usd: r.get(11)?,
+        warm_model: r.get(12)?,
+        warm_until_unix: r.get(13)?,
+        status: r.get(14)?,
+    })
+}

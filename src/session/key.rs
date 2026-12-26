@@ -1,0 +1,60 @@
+use crate::util::canonicalize_project_path;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+pub struct SessionKey {
+    pub project_hash: Arc<str>,
+    pub agent: Arc<str>,
+    pub conversation_id: Arc<str>,
+}
+
+impl SessionKey {
+    pub fn new(project_hash: &str, agent: &str, conversation_id: &str) -> Self {
+        Self {
+            project_hash: Arc::from(project_hash),
+            agent: Arc::from(agent),
+            conversation_id: Arc::from(conversation_id),
+        }
+    }
+
+    pub fn to_storage_id(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.project_hash, self.agent, self.conversation_id
+        )
+    }
+}
+
+/// Hash a project path (canonicalized, trailing slash stripped) to 16 lowercase hex chars.
+pub fn project_hash(path: &str) -> String {
+    let canon = canonicalize_project_path(Path::new(path));
+    let raw = canon.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    let mut h = Sha256::new();
+    h.update(trimmed.as_bytes());
+    hex::encode(&h.finalize()[..8])
+}
+
+/// Resolve `(project_hash, project_path)` from optional header, `EMBER_PROJECT` env, or `"default"`.
+pub fn resolve_project(header: Option<&str>) -> (String, PathBuf) {
+    if let Some(h) = header.map(str::trim).filter(|s| !s.is_empty()) {
+        let canon = canonicalize_project_path(Path::new(h));
+        let hash = project_hash(&canon.to_string_lossy());
+        return (hash, canon);
+    }
+    if let Ok(env_proj) = std::env::var("EMBER_PROJECT") {
+        let trimmed = env_proj.trim();
+        if !trimmed.is_empty() {
+            let canon = canonicalize_project_path(Path::new(trimmed));
+            let hash = project_hash(&canon.to_string_lossy());
+            return (hash, canon);
+        }
+    }
+    let default_path = PathBuf::from("default");
+    let mut h = Sha256::new();
+    h.update(b"default");
+    let hash = hex::encode(&h.finalize()[..8]);
+    (hash, default_path)
+}

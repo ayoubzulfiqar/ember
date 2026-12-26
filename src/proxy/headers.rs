@@ -1,0 +1,13 @@
+pub const X_EMBER_PROJECT: &str = "x-ember-project";
+pub const X_EMBER_AGENT: &str = "x-ember-agent";
+pub const X_EMBER_SESSION: &str = "x-ember-session";
+pub const X_EMBER_PROJECT_HASH: &str = "x-ember-project-hash";
+pub const X_EMBER_PREDICTION: &str = "x-ember-prediction";
+pub const X_EMBER_ROUTE_DECISION: &str = "x-ember-route-decision";
+pub const X_EMBER_MODEL: &str = "x-ember-model";
+pub const X_EMBER_COMPACTED: &str = "x-ember-compacted";
+pub const X_EMBER_NO_COMPACT: &str = "x-ember-no-compact";
+pub const X_EMBER_NO_ROUTE: &str = "x-ember-no-route";
+pub const X_EMBER_NO_KEEPALIVE: &str = "x-ember-no-keepalive";
+pub const X_EMBER_COST_USD: &str = "x-ember-cost-usd";
+pub const X_EMBER_COLD_MISS_USD: &str = "x-ember-cold-miss-usd";
