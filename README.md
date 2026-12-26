@@ -30,13 +30,17 @@ ember init
 ember serve
 ```
 
-Then inspect cold-miss cost attribution:
+Then inspect cold-miss cost attribution and verify your setup:
 
 ```bash
+ember doctor
+ember status --verbose
 ember sessions list
 ember costs attribution --since 5h --group-by pause_bucket
 ember ttl suggest
 ```
+
+See [docs/validation.md](docs/validation.md) for the 5-step real-agent validation protocol and [docs/doctor.md](docs/doctor.md) for check details.
 
 ## Non-Negotiable Constraints
 
@@ -133,20 +137,26 @@ If `server.admin_token` (or `EMBER_ADMIN_TOKEN`) is set, pass `Authorization: Be
 
 ```text
 ember init [--project .] [--yes] [--dry-run] [--no-agents]
-ember uninstall [--project .] [--yes]
+ember uninstall [--project .] [--yes] [--verify]
 ember serve [--bind 127.0.0.1:8080] [--config <path>] [--foreground]
 ember stop
-ember status [--config <path>]
+ember status [--config <path>] [--verbose] [--json]
+ember doctor [--project .] [--config <path>] [--json] [--fix]
 ember daemon install|uninstall|start|stop|status
 ember sessions list [--project .] [--agent <name>] [--since 5h]
 ember sessions show <id>
 ember sessions cost <id>
 ember costs attribution [--project .] [--since 5h] [--group-by pause_bucket|model|session] [--format table|json]
+ember pricing show [--config <path>]
+ember pricing update --from-file <pricing.json> [--config <path>]
+ember capture redact <file>
 ember agents list|enable <name>|disable <name>
 ember ttl list|set <model> <duration>|suggest
 ember keepalive status
 ember config validate|show
 ```
+
+Use `--log-format json` globally for structured JSON logs.
 
 ## Benchmarks
 
