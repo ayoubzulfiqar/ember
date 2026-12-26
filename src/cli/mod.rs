@@ -1,9 +1,13 @@
 pub mod agents;
+pub mod capture;
 pub mod config;
 pub mod costs;
+pub mod doctor;
 pub mod init;
 pub mod keepalive;
+pub mod pricing;
 pub mod serve;
 pub mod sessions;
+pub mod status;
 pub mod ttl;
 pub mod uninstall;

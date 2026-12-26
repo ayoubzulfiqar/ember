@@ -11,6 +11,10 @@ use tracing_subscriber::EnvFilter;
     about = "Keep your LLM prompt cache warm — and your token bill predictable."
 )]
 struct Cli {
+    /// Log output format: text (default) or json
+    #[arg(long, global = true, default_value = "text")]
+    log_format: String,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -34,6 +38,8 @@ enum Commands {
         project: PathBuf,
         #[arg(long, short)]
         yes: bool,
+        #[arg(long)]
+        verify: bool,
     },
     /// Start the ember local proxy daemon
     Serve {
@@ -46,10 +52,25 @@ enum Commands {
     },
     /// Stop the running ember daemon
     Stop,
-    /// Show daemon status
+    /// Show daemon status and recent activity
     Status {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long, short)]
+        verbose: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnose daemon, providers, agents, and recent traffic
+    Doctor {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        fix: bool,
     },
     /// Manage user-level daemon service (systemd / launchd)
     Daemon {
@@ -65,6 +86,16 @@ enum Commands {
     Costs {
         #[command(subcommand)]
         action: CostsAction,
+    },
+    /// Inspect and manually update model pricing table
+    Pricing {
+        #[command(subcommand)]
+        action: PricingAction,
+    },
+    /// Utilities for real-traffic fixture captures
+    Capture {
+        #[command(subcommand)]
+        action: CaptureAction,
     },
     /// Detect and configure AI coding agents
     Agents {
@@ -130,6 +161,25 @@ enum CostsAction {
 }
 
 #[derive(Subcommand)]
+enum PricingAction {
+    Show {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Update {
+        #[arg(long)]
+        from_file: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaptureAction {
+    Redact { file: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum AgentsAction {
     List {
         #[arg(long, default_value = ".")]
@@ -184,13 +234,17 @@ enum ConfigAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if cli.log_format.eq_ignore_ascii_case("json") {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
     match cli.command {
         Commands::Init {
             project,
@@ -198,10 +252,24 @@ async fn main() -> Result<()> {
             dry_run,
             no_agents,
         } => cli::init::run(&project, yes, dry_run, no_agents),
-        Commands::Uninstall { project, yes } => cli::uninstall::run(&project, yes),
+        Commands::Uninstall {
+            project,
+            yes,
+            verify,
+        } => cli::uninstall::run(&project, yes, verify),
         Commands::Serve { bind, config, .. } => cli::serve::run_serve(bind, config).await,
         Commands::Stop => cli::serve::run_stop(),
-        Commands::Status { config } => cli::serve::run_status(config.as_deref()).await,
+        Commands::Status {
+            config,
+            verbose,
+            json,
+        } => cli::status::run(config.as_deref(), verbose, json).await,
+        Commands::Doctor {
+            project,
+            config,
+            json,
+            fix,
+        } => cli::doctor::run(&project, config.as_deref(), json, fix).await,
         Commands::Daemon { action } => {
             let act = match action {
                 DaemonAction::Install => "install",
@@ -228,6 +296,15 @@ async fn main() -> Result<()> {
                 group_by,
                 format,
             } => cli::costs::attribution(&project, &since, &group_by, &format),
+        },
+        Commands::Pricing { action } => match action {
+            PricingAction::Show { config } => cli::pricing::show(config.as_deref()),
+            PricingAction::Update { from_file, config } => {
+                cli::pricing::update_from_file(&from_file, config.as_deref())
+            }
+        },
+        Commands::Capture { action } => match action {
+            CaptureAction::Redact { file } => cli::capture::redact(&file),
         },
         Commands::Agents { action } => match action {
             AgentsAction::List { project } => cli::agents::list(&project),
