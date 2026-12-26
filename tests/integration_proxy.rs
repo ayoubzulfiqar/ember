@@ -107,7 +107,7 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
     assert_eq!(r2.headers()["x-ember-model"], "gemini/hydrogen");
 
     // Allow durable spawn_blocking writes to settle
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Verify management cost endpoint
     let cost_resp = srv

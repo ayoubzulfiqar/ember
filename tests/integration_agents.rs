@@ -31,6 +31,10 @@ fn test_claude_code_dry_run_configure_and_restore() {
         updated["env"]["ANTHROPIC_BASE_URL"],
         "http://127.0.0.1:8080"
     );
+    assert!(updated["env"]["ANTHROPIC_CUSTOM_HEADERS"]
+        .as_str()
+        .unwrap()
+        .contains("X-Ember-Session:"));
 
     // Restore brings back exact original content and removes backup
     let restored = restore_all_backups(proj.path()).unwrap();

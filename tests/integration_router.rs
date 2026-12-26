@@ -101,6 +101,7 @@ fn test_router_cold_vs_warm_and_attribution_fixture() {
             route_decision: "stay".into(),
             cache_prediction: "warm".into(),
             compacted: false,
+            derived_from_body: false,
         })
         .collect();
     store.insert_turns_batch(records).unwrap();
