@@ -1,6 +1,63 @@
 [package]
 name = "ember"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+rust-version = "1.78"
+description = "Keep your LLM prompt cache warm — and your token bill predictable."
+license = "MIT"
 
 [dependencies]
+# Async runtime + HTTP
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls"], default-features = false }
+hyper = "1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Streaming
+bytes = "1"
+futures = "0.3"
+eventsource-stream = "0.2"
+async-stream = "0.3"
+
+# Storage
+rusqlite = { version = "0.32", features = ["bundled"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
+
+# CLI + config
+clap = { version = "4", features = ["derive", "env"] }
+globset = "0.4"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Concurrency primitives
+dashmap = "6"
+arc-swap = "1"
+tokio-util = "0.7"
+parking_lot = "0.12"
+
+# Misc
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "1"
+anyhow = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+dirs = "5"
+notify = "6"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
+tokio-test = "0.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

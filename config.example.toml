@@ -1,0 +1,87 @@
+# ~/.ember/default-config.toml (full example)
+
+[server]
+bind = "127.0.0.1:8080"
+# admin_token = "${EMBER_ADMIN_TOKEN}"   # optional; if unset, mgmt API is localhost-only
+
+[providers.anthropic]
+base_url = "https://api.anthropic.com"
+
+[providers.gemini]
+base_url = "https://generativelanguage.googleapis.com"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+
+[cache_ttl]
+enabled = true
+default = "300s"
+
+[cache_ttl.models]
+"gemini/helium" = "120s"
+"gemini/hydrogen" = "300s"
+"gemini/neon" = "300s"
+"anthropic/claude-sonnet-*" = "300s"
+"anthropic/claude-opus-*" = "300s"
+"openai/gpt-4o" = "300s"
+
+[routing]
+strategy = "cache_aware"
+
+[routing.cache_aware]
+cold_tier_order = ["gemini/hydrogen", "gemini/helium"]
+keep_warm = true
+
+[compaction]
+enabled = false
+trigger_tokens = 80000
+target_tokens = 30000
+preserve_tokens = 8000
+summary_model = "gemini/hydrogen"
+preserve_patterns = [
+  "file: [\\w/.-]+",
+  "[A-Z][a-zA-Z0-9_]+::[a-zA-Z0-9_]+"
+]
+
+[keepalive]
+enabled = false
+providers = ["anthropic"]
+window = "90s"
+max_pings = 3
+min_session_tokens = 50000
+
+[pricing."gemini/helium"]
+input = 1.50
+cache_read = 0.075
+cache_create = 1.875
+output = 7.50
+
+[pricing."gemini/hydrogen"]
+input = 1.50
+cache_read = 0.075
+cache_create = 1.875
+output = 7.50
+
+[pricing."gemini/neon"]
+input = 3.00
+cache_read = 0.30
+cache_create = 3.75
+output = 15.00
+
+[pricing."anthropic/claude-sonnet-4-5"]
+input = 3.00
+cache_read = 0.30
+cache_create = 3.75
+output = 15.00
+
+[pricing."openai/gpt-4o"]
+input = 2.50
+cache_read = 1.25
+cache_create = 2.50
+output = 10.00
+
+[storage]
+path = "~/.ember/daemon.db"
+durable = false
+session_ttl = "1h"
+cache_max_entries = 4096
