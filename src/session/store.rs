@@ -844,6 +844,128 @@ impl SqliteStore {
             .flatten();
         Ok(ts)
     }
+
+    /// Aggregate token and cost totals per provider since `since_ms` (for cost cross-checks).
+    pub fn query_provider_totals(
+        &self,
+        since_ms: i64,
+        provider: Option<&str>,
+    ) -> Result<Vec<ProviderTotals>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT provider,
+                    COUNT(*),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_create_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(cold_miss_usd), 0.0)
+             FROM turns
+             WHERE ts >= ?1 AND (?2 IS NULL OR provider = ?2)
+             GROUP BY provider
+             ORDER BY provider",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ms, provider], |r| {
+                Ok(ProviderTotals {
+                    provider: r.get(0)?,
+                    turns: r.get(1)?,
+                    input_tokens: r.get(2)?,
+                    cache_read_tokens: r.get(3)?,
+                    cache_create_tokens: r.get(4)?,
+                    output_tokens: r.get(5)?,
+                    total_usd: r.get(6)?,
+                    cold_miss_usd: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Aggregate routing decision counts since `since_ms` (for savings report).
+    pub fn query_route_counts(
+        &self,
+        project_hash: Option<&str>,
+        since_ms: i64,
+    ) -> Result<RouteCounts> {
+        let conn = self.pool.get()?;
+        let (pass_through, stay, switch_count, stay_cold_miss_usd): (i64, i64, i64, f64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN route_decision = 'pass_through' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN route_decision = 'stay' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN route_decision = 'switch' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN route_decision = 'stay' THEN cold_miss_usd ELSE 0.0 END), 0.0)
+                 FROM turns
+                 WHERE ts >= ?1 AND (?2 IS NULL OR project_hash = ?2)",
+                params![since_ms, project_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        Ok(RouteCounts {
+            pass_through,
+            stay,
+            switch_count,
+            stay_cold_miss_usd,
+        })
+    }
+
+    /// Aggregate window totals across a project (or all projects if `None`).
+    pub fn query_window_totals(
+        &self,
+        project_hash: Option<&str>,
+        since_ms: i64,
+    ) -> Result<TrafficSummary> {
+        let conn = self.pool.get()?;
+        let (sessions, turns, total_usd, cold_miss_usd, fragile): (i64, i64, f64, f64, i64) = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT session_id),
+                        COUNT(*),
+                        COALESCE(SUM(cost_usd), 0.0),
+                        COALESCE(SUM(cold_miss_usd), 0.0),
+                        COALESCE(SUM(CASE WHEN COALESCE(derived_from_body, 0) != 0 THEN 1 ELSE 0 END), 0)
+                 FROM turns
+                 WHERE ts >= ?1 AND (?2 IS NULL OR project_hash = ?2)",
+                params![since_ms, project_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        let cold_miss_pct = if total_usd > 0.0 {
+            (cold_miss_usd / total_usd) * 100.0
+        } else {
+            0.0
+        };
+        Ok(TrafficSummary {
+            sessions,
+            turns,
+            total_usd,
+            cold_miss_usd,
+            cold_miss_pct,
+            fragile_derivation_turns: fragile,
+            by_agent: Vec::new(),
+            last_turn_ts: None,
+            last_turn_agent: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderTotals {
+    pub provider: String,
+    pub turns: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_create_tokens: i64,
+    pub output_tokens: i64,
+    pub total_usd: f64,
+    pub cold_miss_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteCounts {
+    pub pass_through: i64,
+    pub stay: i64,
+    pub switch_count: i64,
+    pub stay_cold_miss_usd: f64,
 }
 
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSnapshot> {

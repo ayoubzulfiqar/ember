@@ -35,17 +35,28 @@ impl WriteBehind {
 
     /// Non-blocking enqueue. Drops on full queue (logs WARN) unless `durable = true`.
     pub fn push(&self, item: StoreWrite) {
+        self.push_batch(vec![item]);
+    }
+
+    /// Enqueue multiple dependent writes (e.g. project -> session -> turn) together
+    /// so durable mode executes them in a single ordered transaction with no FK races.
+    pub fn push_batch(&self, items: Vec<StoreWrite>) {
+        if items.is_empty() {
+            return;
+        }
         if self.durable {
             let store = self.store.clone();
             drop(tokio::task::spawn_blocking(move || {
-                if let Err(e) = store.apply_writes_batch(&[item]) {
-                    tracing::warn!(error = %e, "durable write failed");
+                if let Err(e) = store.apply_writes_batch(&items) {
+                    tracing::warn!(error = %e, "durable write batch failed");
                 }
             }));
             return;
         }
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(item) {
-            tracing::warn!("write-behind queue full; dropping telemetry record");
+        for item in items {
+            if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(item) {
+                tracing::warn!("write-behind queue full; dropping telemetry record");
+            }
         }
     }
 

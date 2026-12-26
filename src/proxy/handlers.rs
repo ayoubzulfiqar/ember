@@ -430,13 +430,35 @@ pub async fn mgmt_config_get(
 // Proxy endpoints
 // ============================================================
 
+fn resolve_provider_adapter(
+    cfg: &crate::config::Config,
+    headers: &HeaderMap,
+    default_kind: &str,
+) -> Arc<dyn Provider> {
+    if let Some(name) = get_header_ci(headers, X_EMBER_PROVIDER) {
+        if let Some(ep) = cfg.providers.get(name.trim()) {
+            return match ep.adapter_kind(default_kind) {
+                "anthropic" => Arc::new(AnthropicProvider::new(ep.base_url.clone())),
+                "gemini" => Arc::new(GeminiProvider::new(ep.base_url.clone())),
+                _ => Arc::new(OpenAiProvider::new(ep.base_url.clone())),
+            };
+        }
+    }
+    match default_kind {
+        "anthropic" => Arc::new(AnthropicProvider::new(
+            cfg.providers.anthropic.base_url.clone(),
+        )),
+        "gemini" => Arc::new(GeminiProvider::new(cfg.providers.gemini.base_url.clone())),
+        _ => Arc::new(OpenAiProvider::new(cfg.providers.openai.base_url.clone())),
+    }
+}
+
 pub async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let base = state.config.load().providers.anthropic.base_url.clone();
-    let provider = Arc::new(AnthropicProvider::new(base));
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "anthropic");
     handle_tracked_post(state, headers, body, provider, "/v1/messages", None).await
 }
 
@@ -445,8 +467,7 @@ pub async fn openai_chat(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let base = state.config.load().providers.openai.base_url.clone();
-    let provider = Arc::new(OpenAiProvider::new(base));
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai");
     handle_tracked_post(state, headers, body, provider, "/v1/chat/completions", None).await
 }
 
@@ -455,8 +476,7 @@ pub async fn openai_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let base = state.config.load().providers.openai.base_url.clone();
-    let provider = Arc::new(OpenAiProvider::new(base));
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai");
     handle_tracked_post(state, headers, body, provider, "/v1/responses", None).await
 }
 
@@ -466,8 +486,7 @@ pub async fn gemini_generate(
     Path(model_action): Path<String>,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let base = state.config.load().providers.gemini.base_url.clone();
-    let provider = Arc::new(GeminiProvider::new(base));
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "gemini");
     let (model, is_stream) = if let Some(m) = model_action.strip_suffix(":streamGenerateContent") {
         (m.to_string(), true)
     } else if let Some(m) = model_action.strip_suffix(":generateContent") {
@@ -759,15 +778,13 @@ async fn handle_tracked_post(
         .map(|s| s.contains("text/event-stream"))
         .unwrap_or(false);
 
-    // Ensure project record exists in DB (async write-behind).
-    state.write_behind.push(StoreWrite::UpsertProject {
+    let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
+    let project_write = StoreWrite::UpsertProject {
         hash: proj_hash.clone(),
         path: proj_path.clone(),
         name: cfg.project.name.clone(),
         ts_ms: now_ms,
-    });
-
-    let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
+    };
     let no_keepalive = header_truthy(&headers, X_EMBER_NO_KEEPALIVE);
     let auth_header = get_header_ci(&headers, "authorization").map(String::from);
     let api_key_header = get_header_ci(&headers, "x-api-key").map(String::from);
@@ -827,6 +844,7 @@ async fn handle_tracked_post(
                 &state_bg,
                 &session_bg,
                 &cfg_bg,
+                project_write,
                 &proj_hash_bg,
                 &agent_bg,
                 &session_id_bg,
@@ -883,6 +901,7 @@ async fn handle_tracked_post(
             &state,
             &session,
             &cfg,
+            project_write,
             &proj_hash,
             &agent,
             &session_id,
@@ -931,6 +950,7 @@ fn finalize_turn(
     state: &AppState,
     session: &Arc<crate::session::state::CachedSession>,
     cfg: &Arc<crate::config::Config>,
+    project_write: StoreWrite,
     proj_hash: &str,
     agent: &str,
     session_id: &str,
@@ -972,29 +992,30 @@ fn finalize_turn(
     );
 
     let ts_ms = (now_nanos / 1_000_000) as i64;
-    state
-        .write_behind
-        .push(StoreWrite::UpsertSession(session.snapshot()));
-    state.write_behind.push(StoreWrite::InsertTurn(TurnRecord {
-        session_id: session_id.to_string(),
-        project_hash: proj_hash.to_string(),
-        agent: agent.to_string(),
-        ts: ts_ms,
-        model_requested: model_requested.to_string(),
-        model_used: model_used.to_string(),
-        provider: provider_name.to_string(),
-        pause_seconds,
-        input_tokens: usage.input_tokens as i64,
-        cache_read_tokens: usage.cache_read_tokens as i64,
-        cache_create_tokens: usage.cache_create_tokens as i64,
-        output_tokens: usage.output_tokens as i64,
-        cost_usd: turn_cost.total_usd,
-        cold_miss_usd: turn_cost.cold_miss_usd,
-        route_decision: route_decision.to_string(),
-        cache_prediction: cache_prediction.to_string(),
-        compacted,
-        derived_from_body,
-    }));
+    state.write_behind.push_batch(vec![
+        project_write,
+        StoreWrite::UpsertSession(session.snapshot()),
+        StoreWrite::InsertTurn(TurnRecord {
+            session_id: session_id.to_string(),
+            project_hash: proj_hash.to_string(),
+            agent: agent.to_string(),
+            ts: ts_ms,
+            model_requested: model_requested.to_string(),
+            model_used: model_used.to_string(),
+            provider: provider_name.to_string(),
+            pause_seconds,
+            input_tokens: usage.input_tokens as i64,
+            cache_read_tokens: usage.cache_read_tokens as i64,
+            cache_create_tokens: usage.cache_create_tokens as i64,
+            output_tokens: usage.output_tokens as i64,
+            cost_usd: turn_cost.total_usd,
+            cold_miss_usd: turn_cost.cold_miss_usd,
+            route_decision: route_decision.to_string(),
+            cache_prediction: cache_prediction.to_string(),
+            compacted,
+            derived_from_body,
+        }),
+    ]);
 
     if !no_keepalive && provider_name == "anthropic" {
         let sys = session.last_system_prompt.read().clone();

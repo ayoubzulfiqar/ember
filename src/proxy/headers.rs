@@ -5,6 +5,7 @@ pub const X_EMBER_AGENT: &str = "x-ember-agent";
 pub const X_EMBER_SESSION: &str = "x-ember-session";
 pub const X_EMBER_CONVERSATION_ID: &str = "x-ember-conversation-id";
 pub const X_EMBER_CONFIG: &str = "x-ember-config";
+pub const X_EMBER_PROVIDER: &str = "x-ember-provider";
 pub const X_EMBER_PROJECT_HASH: &str = "x-ember-project-hash";
 pub const X_EMBER_PREDICTION: &str = "x-ember-prediction";
 pub const X_EMBER_ROUTE_DECISION: &str = "x-ember-route-decision";

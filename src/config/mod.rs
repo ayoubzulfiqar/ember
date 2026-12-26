@@ -146,6 +146,9 @@ pub struct ProvidersConfig {
     pub anthropic: ProviderEndpointConfig,
     pub gemini: ProviderEndpointConfig,
     pub openai: ProviderEndpointConfig,
+    /// Arbitrary user-defined providers: `[providers."my-groq"] = { type = "openai-compatible", base_url = "..." }`
+    #[serde(flatten)]
+    pub custom: BTreeMap<String, ProviderEndpointConfig>,
 }
 
 impl Default for ProvidersConfig {
@@ -153,20 +156,62 @@ impl Default for ProvidersConfig {
         Self {
             anthropic: ProviderEndpointConfig {
                 base_url: "https://api.anthropic.com".to_string(),
+                provider_type: Some("anthropic".to_string()),
             },
             gemini: ProviderEndpointConfig {
                 base_url: "https://generativelanguage.googleapis.com".to_string(),
+                provider_type: Some("gemini".to_string()),
             },
             openai: ProviderEndpointConfig {
                 base_url: "https://api.openai.com/v1".to_string(),
+                provider_type: Some("openai".to_string()),
             },
+            custom: BTreeMap::new(),
         }
+    }
+}
+
+impl ProvidersConfig {
+    /// Look up a provider by name (built-in or custom registry entry).
+    pub fn get(&self, name: &str) -> Option<&ProviderEndpointConfig> {
+        match name {
+            "anthropic" => Some(&self.anthropic),
+            "gemini" => Some(&self.gemini),
+            "openai" => Some(&self.openai),
+            other => self.custom.get(other),
+        }
+    }
+
+    /// Iterate over all configured providers `(name, config)`.
+    pub fn iter_all(&self) -> Vec<(String, &ProviderEndpointConfig)> {
+        let mut out = vec![
+            ("anthropic".to_string(), &self.anthropic),
+            ("gemini".to_string(), &self.gemini),
+            ("openai".to_string(), &self.openai),
+        ];
+        for (k, v) in &self.custom {
+            out.push((k.clone(), v));
+        }
+        out
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderEndpointConfig {
     pub base_url: String,
+    #[serde(default, rename = "type")]
+    pub provider_type: Option<String>,
+}
+
+impl ProviderEndpointConfig {
+    pub fn adapter_kind<'a>(&self, fallback: &'a str) -> &'a str {
+        match self.provider_type.as_deref() {
+            Some("anthropic") | Some("anthropic-compatible") => "anthropic",
+            Some("gemini") | Some("gemini-compatible") => "gemini",
+            Some("openai") | Some("openai-compatible") => "openai",
+            _ => fallback,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,11 +394,15 @@ pub struct ProvidersFragment {
     pub anthropic: Option<ProviderEndpointFragment>,
     pub gemini: Option<ProviderEndpointFragment>,
     pub openai: Option<ProviderEndpointFragment>,
+    #[serde(flatten)]
+    pub custom: BTreeMap<String, ProviderEndpointFragment>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderEndpointFragment {
     pub base_url: Option<String>,
+    #[serde(rename = "type")]
+    pub provider_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -465,6 +514,17 @@ impl Config {
             if let Some(o) = &p.openai {
                 if let Some(u) = &o.base_url {
                     self.providers.openai.base_url = u.clone();
+                }
+            }
+            for (name, ep) in &p.custom {
+                if let Some(url) = &ep.base_url {
+                    self.providers.custom.insert(
+                        name.clone(),
+                        ProviderEndpointConfig {
+                            base_url: url.clone(),
+                            provider_type: ep.provider_type.clone(),
+                        },
+                    );
                 }
             }
         }
