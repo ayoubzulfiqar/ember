@@ -1,0 +1,23 @@
+{
+  "id": "chatcmpl-nonstream",
+  "object": "chat.completion",
+  "model": "gpt-4o",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hello from OpenAI mock!"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 50000,
+    "completion_tokens": 100,
+    "total_tokens": 50100,
+    "prompt_tokens_details": {
+      "cached_tokens": 40000
+    }
+  }
+}

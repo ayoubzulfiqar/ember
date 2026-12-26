@@ -1,0 +1,20 @@
+# Ember Architecture
+
+Ember uses a strict three-store split so the request hot path stays below 3ms p99:
+
+1. **In-memory state (`DashMap`):** `SessionCache` holds `Arc<CachedSession>` entries keyed by `(project_hash, agent, conversation_id)`. Counters (`last_turn_at`, `context_tokens`, `turn_count`, `total_cost_usd`, `cold_miss_usd`) use lock-free atomics (`f64` stored as `u64` bits).
+2. **Configuration (`ArcSwap` + `LayerCache`):** Global config lives in `ArcSwap<Config>` for lock-free reads. Per-request 6-layer overrides (compiled defaults -> global -> global×agent -> project -> project×agent -> project×model) are cached in `DashMap` with mtime invalidation and `notify` watching.
+3. **Persistence (SQLite via `r2d2_sqlite` + `WriteBehind`):** A 4-connection WAL-mode SQLite pool stores `projects`, `sessions`, `turns`, `compactions`, and `keepalives`. Request handlers push telemetry into a bounded `mpsc` queue flushed in batches every 500ms or 128 items (or synchronously when `storage.durable = true`).
+
+## Request Lifecycle
+
+1. Resolve `project_hash` (`X-Ember-Project` / `EMBER_PROJECT` / `"default"`) and `agent` (`X-Ember-Agent`).
+2. Parse request body once for model, conversation ID derivation, compaction check, and streaming flag.
+3. Cancel any active keepalive task for the session.
+4. Load `CachedSession` from `DashMap` (falling back to SQLite once on cache miss).
+5. Resolve 6-layer config and compute `TtlRegistry`.
+6. Run pure `router::decide()` to choose `KeepWarm`, `SwitchCold`, or `PassThrough`.
+7. Optionally rewrite `model` (if switched) and run opt-in fail-open compaction (if triggered).
+8. Forward request to upstream provider with pass-through auth/provider headers verbatim.
+9. Stream SSE response chunks while parsing only usage-bearing events (`message_start`/`message_delta`, OpenAI `usage`, Gemini `usageMetadata`), or parse non-streaming JSON.
+10. Update `CachedSession`, enqueue `TurnRecord` + session snapshot to `WriteBehind`, and optionally schedule Anthropic keepalive.

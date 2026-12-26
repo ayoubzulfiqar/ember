@@ -1,0 +1,19 @@
+{
+  "id": "msg_01nonstream",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5",
+  "content": [
+    {
+      "type": "text",
+      "text": "Hello from Anthropic mock!"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "usage": {
+    "input_tokens": 50000,
+    "cache_creation_input_tokens": 2000,
+    "cache_read_input_tokens": 10000,
+    "output_tokens": 120
+  }
+}

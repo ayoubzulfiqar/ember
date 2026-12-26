@@ -1,0 +1,21 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "Hello from Gemini mock!"
+          }
+        ],
+        "role": "model"
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 60000,
+    "cachedContentTokenCount": 45000,
+    "candidatesTokenCount": 250,
+    "totalTokenCount": 60250
+  }
+}
