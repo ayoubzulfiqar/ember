@@ -465,6 +465,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "r2d2",
  "r2d2_sqlite",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

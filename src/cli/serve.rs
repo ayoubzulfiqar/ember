@@ -40,6 +40,7 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
     let (write_behind, mut wb_handle) = WriteBehind::spawn(store.clone(), cfg.storage.durable);
     let keepalive = KeepaliveRegistry::new();
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(90))
         .build()?;

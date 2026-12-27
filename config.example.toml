@@ -42,6 +42,7 @@ trigger_tokens = 80000
 target_tokens = 30000
 preserve_tokens = 8000
 summary_model = "gemini/hydrogen"
+# summary_api_key_env = "GEMINI_API_KEY" # global, required when summarizing through a different upstream
 preserve_patterns = [
   "file: [\\w/.-]+",
   "[A-Z][a-zA-Z0-9_]+::[a-zA-Z0-9_]+"

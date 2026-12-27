@@ -3,13 +3,16 @@ use crate::cost;
 use crate::providers::usage;
 use crate::session::derive::extract_text_content;
 use crate::util::{estimate_tokens, infer_provider, strip_provider_prefix};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 const PROMPT_TEMPLATE: &str = include_str!("prompt.txt");
 
 #[derive(Debug, Clone)]
 pub struct CompactionOutcome {
-    pub new_body: Vec<u8>,
+    pub new_body: Option<Vec<u8>>,
     pub tokens_before: u64,
     pub tokens_after: u64,
     pub cost_usd: f64,
@@ -21,35 +24,19 @@ pub fn should_compact(cfg: &CompactionConfig, turn_count: u32, est_tokens: u64) 
 
 /// Estimate total token count of a JSON request body's messages/contents.
 pub fn estimate_request_tokens(body: &Value) -> u64 {
-    let mut total = 0u64;
-    if let Some(sys) = body.get("system") {
-        if let Some(s) = sys.as_str() {
-            total += estimate_tokens(s);
-        } else if let Some(t) = extract_text_content(Some(sys)) {
-            total += estimate_tokens(&t);
-        }
-    }
-    if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
-        for m in msgs {
-            if let Some(t) = extract_text_content(m.get("content")) {
-                total += estimate_tokens(&t);
-            } else {
-                total += estimate_tokens(&m.to_string());
-            }
-        }
-    }
-    if let Some(contents) = body.get("contents").and_then(|v| v.as_array()) {
-        for c in contents {
-            if let Some(parts) = c.get("parts").and_then(|v| v.as_array()) {
-                for p in parts {
-                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                        total += estimate_tokens(t);
-                    }
-                }
-            }
-        }
-    }
-    total
+    [
+        "system",
+        "systemInstruction",
+        "system_instruction",
+        "instructions",
+        "messages",
+        "contents",
+        "input",
+    ]
+    .into_iter()
+    .filter_map(|name| body.get(name))
+    .map(|value| estimate_tokens(&value.to_string()))
+    .sum()
 }
 
 /// Split `messages` into `(older, recent)` keeping at least `preserve_tokens` at the tail.
@@ -58,31 +45,39 @@ pub fn split_messages(messages: &[Value], preserve_tokens: u64) -> (Vec<Value>, 
         return (Vec::new(), messages.to_vec());
     }
     let mut kept_tokens = 0u64;
-    let mut split_idx = messages.len();
-    for (idx, msg) in messages.iter().enumerate().rev() {
-        let tok = extract_text_content(msg.get("content"))
-            .map(|s| estimate_tokens(&s))
-            .unwrap_or_else(|| estimate_tokens(&msg.to_string()));
-        if split_idx < messages.len() && kept_tokens >= preserve_tokens {
-            break;
+    for (index, message) in messages.iter().enumerate().rev() {
+        kept_tokens += estimate_tokens(&message.to_string());
+        if kept_tokens >= preserve_tokens && index > 0 && starts_user_turn(message) {
+            return (messages[..index].to_vec(), messages[index..].to_vec());
         }
-        kept_tokens += tok;
-        split_idx = idx;
     }
-    if split_idx == 0 {
-        return (Vec::new(), messages.to_vec());
+    (Vec::new(), messages.to_vec())
+}
+
+fn starts_user_turn(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
     }
-    (
-        messages[..split_idx].to_vec(),
-        messages[split_idx..].to_vec(),
-    )
+    ["content", "parts"].into_iter().all(|field| {
+        !message
+            .get(field)
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(Value::as_str) == Some("tool_result")
+                        || part.get("functionResponse").is_some()
+                        || part.get("function_response").is_some()
+                })
+            })
+    })
 }
 
 pub fn build_prompt(target_tokens: u64, older_messages: &[Value]) -> String {
     let mut serialized = String::new();
     for m in older_messages {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let text = extract_text_content(m.get("content")).unwrap_or_else(|| m.to_string());
+        let text = extract_text_content(m.get("content").or_else(|| m.get("parts")))
+            .unwrap_or_else(|| m.to_string());
         serialized.push_str(&format!("[{role}]\n{text}\n\n"));
     }
     PROMPT_TEMPLATE
@@ -90,129 +85,272 @@ pub fn build_prompt(target_tokens: u64, older_messages: &[Value]) -> String {
         .replace("{older_messages}", &serialized)
 }
 
-/// Run compaction synchronously against `cfg.compaction.summary_model`.
-/// Fail-open: returns `None` on any error so caller forwards original messages unchanged.
-pub async fn compact_request(
+struct SummaryTarget<'a> {
+    protocol: &'a str,
+    base_url: &'a str,
+    headers: HeaderMap,
+}
+
+fn summary_target<'a>(
+    global: &'a Config,
+    model: &'a str,
+    upstream: (&str, &str),
+    headers: &HeaderMap,
+) -> Option<SummaryTarget<'a>> {
+    let name = infer_provider(model);
+    let endpoint = global.providers.get(name)?;
+    let protocol = endpoint.adapter_kind(name);
+    let base_url = endpoint.base_url.trim_end_matches('/');
+    let same_upstream = name == upstream.0 && base_url == upstream.1.trim_end_matches('/');
+    let mut credentials = HeaderMap::new();
+    if same_upstream {
+        for key in [
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "anthropic-version",
+            "anthropic-beta",
+            "openai-organization",
+            "openai-project",
+        ] {
+            if let Some(value) = headers.get(key) {
+                credentials.insert(key, value.clone());
+            }
+        }
+    } else if name == infer_provider(&global.compaction.summary_model) {
+        let env = global.compaction.summary_api_key_env.as_deref()?;
+        let secret = std::env::var(env)
+            .ok()
+            .filter(|secret| !secret.trim().is_empty())?;
+        let (header, value) = match protocol {
+            "anthropic" => ("x-api-key", secret),
+            "gemini" => ("x-goog-api-key", secret),
+            "openai" => (AUTHORIZATION.as_str(), format!("Bearer {secret}")),
+            _ => return None,
+        };
+        credentials.insert(header, HeaderValue::from_str(&value).ok()?);
+    } else {
+        return None;
+    }
+    if protocol == "anthropic" && !credentials.contains_key("anthropic-version") {
+        credentials.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
+    Some(SummaryTarget {
+        protocol,
+        base_url,
+        headers: credentials,
+    })
+}
+
+/// Summarize at an approved upstream, while preserving whole recent user turns.
+pub(crate) async fn compact_request(
     client: &reqwest::Client,
     cfg: &Config,
+    global: &Config,
     body: &Value,
-    auth_header: Option<&str>,
-    api_key_header: Option<&str>,
+    upstream: (&str, &str, &str),
+    headers: &HeaderMap,
 ) -> Option<CompactionOutcome> {
-    let messages = body.get("messages")?.as_array()?;
+    let (field, messages) = ["messages", "contents", "input"]
+        .into_iter()
+        .find_map(|field| {
+            body.get(field)
+                .and_then(Value::as_array)
+                .map(|messages| (field, messages))
+        })?;
     let tokens_before = estimate_request_tokens(body);
     let (older, recent) = split_messages(messages, cfg.compaction.preserve_tokens);
     if older.is_empty() {
         return None;
     }
 
-    let prompt = build_prompt(cfg.compaction.target_tokens, &older);
     let summary_model = &cfg.compaction.summary_model;
-    let provider = infer_provider(summary_model);
-    let bare_model = strip_provider_prefix(summary_model);
-
-    let (url, payload) = match provider {
-        "anthropic" => {
-            let base = cfg.providers.anthropic.base_url.trim_end_matches('/');
-            (
-                format!("{base}/v1/messages"),
-                json!({
-                    "model": bare_model,
-                    "max_tokens": cfg.compaction.target_tokens.min(8192),
-                    "messages": [{"role": "user", "content": prompt}],
-                }),
-            )
-        }
+    let target = summary_target(global, summary_model, (upstream.0, upstream.1), headers)?;
+    let model = strip_provider_prefix(summary_model);
+    let limit = cfg.compaction.target_tokens.min(8192);
+    let prompt = build_prompt(cfg.compaction.target_tokens, &older);
+    let base = target.base_url;
+    let (url, payload) = match target.protocol {
+        "anthropic" => (
+            format!("{base}/v1/messages"),
+            json!({
+                "model": model, "max_tokens": limit,
+                "messages": [{"role": "user", "content": prompt}],
+            }),
+        ),
         "gemini" => {
-            let base = cfg.providers.gemini.base_url.trim_end_matches('/');
+            let mut url = reqwest::Url::parse(base).ok()?;
+            url.path_segments_mut().ok()?.extend([
+                "v1beta",
+                "models",
+                &format!("{model}:generateContent"),
+            ]);
             (
-                format!("{base}/v1beta/models/{bare_model}:generateContent"),
+                url.to_string(),
                 json!({
+                    "generationConfig": {"maxOutputTokens": limit},
                     "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 }),
             )
         }
-        _ => {
-            let base = cfg.providers.openai.base_url.trim_end_matches('/');
-            let url = if base.ends_with("/v1") {
+        "openai" => (
+            if base.ends_with("/v1") {
                 format!("{base}/chat/completions")
             } else {
                 format!("{base}/v1/chat/completions")
-            };
-            (
-                url,
-                json!({
-                    "model": bare_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                }),
-            )
-        }
+            },
+            json!({
+                "model": model, "max_completion_tokens": limit,
+                "messages": [{"role": "user", "content": prompt}],
+            }),
+        ),
+        _ => return None,
     };
-
-    let mut req = client.post(&url).json(&payload);
-    if let Some(a) = auth_header {
-        req = req.header("authorization", a);
-    }
-    if let Some(k) = api_key_header {
-        if provider == "anthropic" {
-            req = req.header("x-api-key", k);
-        } else if provider == "gemini" {
-            req = req.header("x-goog-api-key", k);
-        }
-    }
-
-    let resp = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            tracing::warn!(status = %r.status(), "compaction summary call returned non-2xx; failing open");
-            return None;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "compaction summary call failed; failing open");
-            return None;
-        }
+    let response = client
+        .post(url)
+        .headers(target.headers)
+        .json(&payload)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let response: Value = response.json().await.ok()?;
+    let usage = match target.protocol {
+        "anthropic" => usage::parse_anthropic(&response),
+        "gemini" => usage::parse_gemini(&response),
+        _ => usage::parse_openai(&response),
     };
+    let cost_usd = usage
+        .zip(cost::lookup_pricing(&cfg.pricing, summary_model))
+        .map(|(usage, pricing)| cost::compute(usage, &pricing).total_usd)
+        .unwrap_or_default();
 
-    let resp_json: Value = match resp.json().await {
-        Ok(j) => j,
-        Err(e) => {
-            tracing::warn!(error = %e, "compaction summary JSON parse failed; failing open");
-            return None;
-        }
-    };
-
-    let summary_text = extract_summary_text(provider, &resp_json)?;
-    let parsed_usage = match provider {
-        "anthropic" => usage::parse_anthropic(&resp_json),
-        "gemini" => usage::parse_gemini(&resp_json),
-        _ => usage::parse_openai(&resp_json),
-    }
-    .unwrap_or_default();
-
-    let cost_usd = cost::lookup_pricing(&cfg.pricing, summary_model)
-        .map(|p| cost::compute(parsed_usage, &p).total_usd)
-        .unwrap_or(0.0);
-
-    let mut new_messages = Vec::with_capacity(1 + recent.len());
-    new_messages.push(json!({
-        "role": "system",
-        "content": format!("<session-summary>{summary_text}</session-summary>"),
-    }));
-    new_messages.extend(recent);
-
-    let mut new_body = body.clone();
-    if let Some(obj) = new_body.as_object_mut() {
-        obj.insert("messages".to_string(), Value::Array(new_messages));
-    }
-    let tokens_after = estimate_request_tokens(&new_body);
-    let new_bytes = serde_json::to_vec(&new_body).ok()?;
-
+    let revised = extract_summary_text(target.protocol, &response)
+        .filter(|summary| !summary.trim().is_empty())
+        .and_then(|summary| {
+            let summary =
+                with_preserved_references(summary, &older, &cfg.compaction.preserve_patterns);
+            append_summary(body, field, recent, upstream.2, &summary)
+        });
+    let tokens_after = revised
+        .as_ref()
+        .map_or(tokens_before, estimate_request_tokens);
+    let new_body = revised
+        .filter(|_| tokens_after < tokens_before)
+        .and_then(|value| serde_json::to_vec(&value).ok());
     Some(CompactionOutcome {
-        new_body: new_bytes,
+        tokens_after: if new_body.is_some() {
+            tokens_after
+        } else {
+            tokens_before
+        },
+        new_body,
         tokens_before,
-        tokens_after,
         cost_usd,
     })
+}
+
+fn with_preserved_references(mut summary: String, older: &[Value], patterns: &[String]) -> String {
+    let transcript = older.iter().map(Value::to_string).collect::<Vec<_>>().join(
+        "
+",
+    );
+    let mut references = BTreeSet::new();
+    for regex in patterns
+        .iter()
+        .filter_map(|pattern| regex::Regex::new(pattern).ok())
+    {
+        for reference in regex
+            .find_iter(&transcript)
+            .map(|matched| matched.as_str())
+            .filter(|text| text.len() <= 200)
+            .take(64)
+        {
+            references.insert(reference);
+        }
+    }
+    for reference in references.into_iter().take(64) {
+        summary.push_str(
+            "
+- ",
+        );
+        summary.push_str(reference);
+    }
+    format!("<session-summary>{summary}</session-summary>")
+}
+
+fn append_summary(
+    body: &Value,
+    field: &str,
+    mut recent: Vec<Value>,
+    provider: &str,
+    summary: &str,
+) -> Option<Value> {
+    let mut body = body.clone();
+    match field {
+        "contents" => {
+            let key = if body.get("system_instruction").is_some() {
+                "system_instruction"
+            } else {
+                "systemInstruction"
+            };
+            let system = body
+                .as_object_mut()?
+                .entry(key)
+                .or_insert_with(|| json!({"parts": []}));
+            system
+                .get_mut("parts")?
+                .as_array_mut()?
+                .push(json!({"text": summary}));
+        }
+        "input" => {
+            let instructions = body
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            body["instructions"] = json!(format!(
+                "{instructions}
+
+{summary}"
+            ));
+        }
+        _ if provider == "anthropic" => {
+            if let Some(blocks) = body.get_mut("system").and_then(Value::as_array_mut) {
+                blocks.push(json!({"type": "text", "text": summary}));
+            } else {
+                let instructions = body
+                    .get("system")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                body["system"] = json!(format!(
+                    "{instructions}
+
+{summary}"
+                ));
+            }
+        }
+        _ => {
+            let prefix_len = body
+                .get(field)?
+                .as_array()?
+                .iter()
+                .take_while(|message| {
+                    matches!(
+                        message.get("role").and_then(Value::as_str),
+                        Some("system" | "developer")
+                    )
+                })
+                .count();
+            let mut messages = body.get(field)?.as_array()?[..prefix_len].to_vec();
+            messages.push(json!({"role": "system", "content": summary}));
+            messages.append(&mut recent);
+            recent = messages;
+        }
+    }
+    body[field] = Value::Array(recent);
+    Some(body)
 }
 
 fn extract_summary_text(provider: &str, v: &Value) -> Option<String> {
@@ -250,6 +388,19 @@ fn extract_summary_text(provider: &str, v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_anthropic_tool_results_with_their_requests() {
+        let messages = json!([
+            {"role": "user", "content": "an earlier question"},
+            {"role": "user", "content": "Use the tool"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "look_up", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "result"}]},
+        ]);
+        let (_, recent) = split_messages(messages.as_array().unwrap(), 1);
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0]["content"], "Use the tool");
+    }
 
     #[test]
     fn test_should_compact() {

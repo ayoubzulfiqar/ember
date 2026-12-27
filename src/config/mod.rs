@@ -287,6 +287,7 @@ pub struct CompactionConfig {
     pub target_tokens: u64,
     pub preserve_tokens: u64,
     pub summary_model: String,
+    pub summary_api_key_env: Option<String>,
     pub preserve_patterns: Vec<String>,
 }
 
@@ -298,6 +299,7 @@ impl Default for CompactionConfig {
             target_tokens: 30_000,
             preserve_tokens: 8_000,
             summary_model: "gemini/hydrogen".to_string(),
+            summary_api_key_env: None,
             preserve_patterns: vec![
                 r"file: [\w/.-]+".to_string(),
                 r"[A-Z][a-zA-Z0-9_]+::[a-zA-Z0-9_]+".to_string(),
@@ -448,6 +450,7 @@ pub struct CompactionFragment {
     pub target_tokens: Option<u64>,
     pub preserve_tokens: Option<u64>,
     pub summary_model: Option<String>,
+    pub summary_api_key_env: Option<String>,
     pub preserve_patterns: Option<Vec<String>>,
 }
 
@@ -593,6 +596,9 @@ impl Config {
             if let Some(m) = &c.summary_model {
                 self.compaction.summary_model = m.clone();
             }
+            if c.summary_api_key_env.is_some() {
+                self.compaction.summary_api_key_env = c.summary_api_key_env.clone();
+            }
             if let Some(pats) = &c.preserve_patterns {
                 self.compaction.preserve_patterns = pats.clone();
             }
@@ -653,6 +659,23 @@ impl Config {
 
     /// Validate all fields, failing fast with clear messages.
     pub fn validate(&self) -> Result<()> {
+        for (name, endpoint) in self.providers.iter_all() {
+            let url = reqwest::Url::parse(&endpoint.base_url)
+                .with_context(|| format!("invalid providers.{name}.base_url"))?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.host_str().is_none()
+            {
+                bail!("providers.{name}.base_url must be an HTTP(S) URL without embedded credentials, query, or fragment");
+            }
+        }
+        for pattern in &self.compaction.preserve_patterns {
+            regex::Regex::new(pattern)
+                .with_context(|| format!("invalid compaction preserve pattern {pattern:?}"))?;
+        }
         if !matches!(
             self.routing.strategy.as_str(),
             "cache_aware" | "pass_through"

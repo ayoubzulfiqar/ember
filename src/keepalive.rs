@@ -1,13 +1,16 @@
 use crate::config::Config;
 use crate::cost;
 use crate::providers::usage;
-use crate::session::state::KeepaliveRecord;
+use crate::session::cache::SessionCache;
+use crate::session::state::{CachedSession, KeepaliveRecord};
 use crate::session::write_behind::{StoreWrite, WriteBehind};
-use crate::util::{now_unix_ms, strip_provider_prefix};
+use crate::util::now_unix_nanos;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +28,7 @@ struct ActiveKeepalive {
 
 #[derive(Clone, Default)]
 pub struct KeepaliveRegistry {
-    tasks: Arc<DashMap<String, ActiveKeepalive>>,
+    tasks: Arc<DashMap<String, Arc<ActiveKeepalive>>>,
 }
 
 impl KeepaliveRegistry {
@@ -33,156 +36,183 @@ impl KeepaliveRegistry {
         Self::default()
     }
 
-    /// Cancel any active keepalive loop for `session_id`.
     pub fn cancel(&self, session_id: &str) {
-        if let Some((_, entry)) = self.tasks.remove(session_id) {
-            entry.token.cancel();
+        if let Some((_, task)) = self.tasks.remove(session_id) {
+            task.token.cancel();
         }
     }
 
-    /// Cancel all active keepalives (used on graceful shutdown).
     pub fn cancel_all(&self) {
-        let keys: Vec<String> = self.tasks.iter().map(|e| e.key().clone()).collect();
-        for k in keys {
-            self.cancel(&k);
+        let keys: Vec<_> = self.tasks.iter().map(|entry| entry.key().clone()).collect();
+        for key in keys {
+            self.cancel(&key);
         }
     }
 
-    /// List currently scheduled keepalive tasks.
     pub fn active(&self) -> Vec<KeepaliveTaskInfo> {
-        self.tasks.iter().map(|e| e.value().info.clone()).collect()
+        self.tasks
+            .iter()
+            .map(|entry| entry.value().info.clone())
+            .collect()
     }
 
-    /// Cancel existing task and schedule a new Anthropic keepalive loop.
     #[allow(clippy::too_many_arguments)]
-    pub fn schedule(
+    pub(crate) fn schedule(
         &self,
-        session_id: String,
+        session: Arc<CachedSession>,
+        generation: u64,
         model: String,
         context_tokens: u64,
-        system_prompt: Option<Value>,
-        first_user_msg: Option<Value>,
-        auth_header: Option<String>,
-        api_key_header: Option<String>,
+        request: reqwest::RequestBuilder,
         cfg: Arc<Config>,
-        client: reqwest::Client,
-        write_behind: WriteBehind,
+        ttl_nanos: u64,
+        cache: SessionCache,
+        writer: WriteBehind,
     ) {
-        self.cancel(&session_id);
-
-        if !cfg.keepalive.enabled {
+        if context_tokens < cfg.keepalive.min_session_tokens || cfg.keepalive.max_pings == 0 {
             return;
         }
-        if !cfg.keepalive.providers.iter().any(|p| p == "anthropic") {
-            return;
-        }
-        if context_tokens < cfg.keepalive.min_session_tokens {
-            return;
-        }
-        let Ok(window) = cfg.keepalive.window_duration() else {
+        let Ok(interval) = cfg.keepalive.window_duration() else {
             return;
         };
-        if cfg.keepalive.max_pings == 0 {
+        let interval_nanos = interval.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let now = now_unix_nanos();
+        if now.saturating_add(interval_nanos) >= session.warm_until.load(Ordering::Relaxed) {
             return;
         }
-
-        let token = CancellationToken::new();
-        let child_token = token.clone();
-        let info = KeepaliveTaskInfo {
-            session_id: session_id.clone(),
-            model: model.clone(),
-            scheduled_at_ms: now_unix_ms(),
-            max_pings: cfg.keepalive.max_pings,
-        };
-        self.tasks.insert(
-            session_id.clone(),
-            ActiveKeepalive {
-                token,
-                info: info.clone(),
+        let session_id = session.key.to_storage_id();
+        let task = Arc::new(ActiveKeepalive {
+            token: CancellationToken::new(),
+            info: KeepaliveTaskInfo {
+                session_id: session_id.clone(),
+                model: model.clone(),
+                scheduled_at_ms: (now / 1_000_000) as i64,
+                max_pings: cfg.keepalive.max_pings,
             },
-        );
+        });
+        if let Some(previous) = self.tasks.insert(session_id.clone(), Arc::clone(&task)) {
+            previous.token.cancel();
+        }
 
         let registry = self.clone();
         tokio::spawn(async move {
-            let base = cfg
-                .providers
-                .anthropic
-                .base_url
-                .trim_end_matches('/')
-                .to_string();
-            let url = format!("{base}/v1/messages");
-            let bare_model = strip_provider_prefix(&model).to_string();
-            let mut body_obj = serde_json::Map::new();
-            body_obj.insert("model".to_string(), Value::String(bare_model));
-            body_obj.insert("max_tokens".to_string(), json!(1));
-            if let Some(sys) = system_prompt {
-                body_obj.insert("system".to_string(), sys);
-            }
-            if let Some(first) = first_user_msg {
-                body_obj.insert("messages".to_string(), json!([first]));
-            } else {
-                body_obj.insert(
-                    "messages".to_string(),
-                    json!([{"role": "user", "content": "ping"}]),
-                );
-            }
-            let payload = Value::Object(body_obj);
-
             for _ in 0..cfg.keepalive.max_pings {
-                tokio::select! {
-                    _ = child_token.cancelled() => {
-                        break;
-                    }
-                    _ = tokio::time::sleep(window) => {}
-                }
-
-                let mut req = client.post(&url).json(&payload);
-                if let Some(a) = &auth_header {
-                    req = req.header("authorization", a);
-                }
-                if let Some(k) = &api_key_header {
-                    req = req.header("x-api-key", k);
-                }
-
-                let (hit, cost_usd) = match req.send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                        Ok(j) => {
-                            let u = usage::parse_anthropic(&j).unwrap_or_default();
-                            let c = cost::lookup_pricing(&cfg.pricing, &model)
-                                .map(|p| cost::compute(u, &p).total_usd)
-                                .unwrap_or(0.0);
-                            (if u.cache_read_tokens > 0 { 1 } else { 0 }, c)
-                        }
-                        Err(_) => (-1, 0.0),
-                    },
-                    _ => (-1, 0.0),
+                let Some(request) = request.try_clone() else {
+                    break;
                 };
-
-                if let Err(error) = write_behind
-                    .push(StoreWrite::InsertKeepalive(KeepaliveRecord {
-                        session_id: session_id.clone(),
-                        ts: now_unix_ms(),
-                        model: model.clone(),
-                        cost_usd,
-                        hit,
-                    }))
-                    .await
-                {
-                    tracing::warn!(%error, "failed to enqueue keepalive telemetry");
+                tokio::select! {
+                    biased;
+                    () = task.token.cancelled() => break,
+                    () = tokio::time::sleep(interval) => {}
                 }
-
-                if hit == -1 {
+                let started = now_unix_nanos();
+                let result = tokio::select! {
+                    biased;
+                    () = task.token.cancelled() => break,
+                    result = ping(request) => result,
+                };
+                let _guard = cache.lock_session(&session_id).await;
+                if task.token.is_cancelled()
+                    || session.request_generation.load(Ordering::Relaxed) != generation
+                {
                     break;
                 }
-            }
-
-            // Only remove if our entry is still the current one.
-            if let Some(current) = registry.tasks.get(&session_id) {
-                if current.info.scheduled_at_ms == info.scheduled_at_ms {
-                    drop(current);
-                    registry.tasks.remove(&session_id);
+                let (hit, cost_usd) = match result {
+                    Some(tokens) => {
+                        let price = cost::lookup_pricing(&cfg.pricing, &model);
+                        let amount = price
+                            .as_ref()
+                            .map_or(0.0, |price| cost::compute(tokens, price).total_usd);
+                        (i64::from(tokens.cache_read_tokens > 0), amount)
+                    }
+                    None => (-1, 0.0),
+                };
+                let mut writes = vec![StoreWrite::InsertKeepalive(KeepaliveRecord {
+                    session_id: session_id.clone(),
+                    ts: (started / 1_000_000) as i64,
+                    model: model.clone(),
+                    cost_usd,
+                    hit,
+                })];
+                let warm_until = started.saturating_add(ttl_nanos);
+                if hit == 1 {
+                    let mut snapshot = session.snapshot();
+                    snapshot.warm_until_unix = Some(warm_until.div_ceil(1_000_000_000) as i64);
+                    writes.push(StoreWrite::UpsertSession(snapshot));
                 }
+                if let Err(error) = writer.push_batch(writes).await {
+                    tracing::warn!(%error, "failed to enqueue keepalive telemetry");
+                    break;
+                }
+                if hit != 1 {
+                    break;
+                }
+                session.warm_until.fetch_max(warm_until, Ordering::Relaxed);
             }
+            registry
+                .tasks
+                .remove_if(&session_id, |_, current| Arc::ptr_eq(current, &task));
         });
     }
+}
+
+/// Preserve the original cache prefix and use Anthropic's zero-output pre-warm request.
+pub(crate) fn replay_body(bytes: &[u8]) -> Option<Value> {
+    let mut body: Value = serde_json::from_slice(bytes).ok()?;
+    let data = body.as_object_mut()?;
+    let has_breakpoint = ["cache_control", "system", "tools", "messages"]
+        .iter()
+        .any(|key| {
+            data.get(*key).is_some_and(|value| {
+                if *key == "cache_control" {
+                    value.get("type").and_then(Value::as_str) == Some("ephemeral")
+                } else {
+                    has_cache_control(value)
+                }
+            })
+        });
+    let unsupported = data
+        .get("thinking")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "disabled")
+        || data
+            .get("output_config")
+            .and_then(|value| value.get("format"))
+            .is_some()
+        || matches!(
+            data.get("tool_choice")
+                .and_then(|value| value.get("type"))
+                .and_then(Value::as_str),
+            Some("tool" | "any")
+        );
+    if !has_breakpoint || unsupported {
+        return None;
+    }
+    data.insert("max_tokens".into(), json!(0));
+    data.insert("stream".into(), json!(false));
+    Some(body)
+}
+
+fn has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(has_cache_control),
+        Value::Object(fields) => {
+            fields.get("cache_control").is_some_and(|control| {
+                control.get("type").and_then(Value::as_str) == Some("ephemeral")
+            }) || fields.get("content").is_some_and(has_cache_control)
+        }
+        _ => false,
+    }
+}
+
+async fn ping(request: reqwest::RequestBuilder) -> Option<usage::Usage> {
+    let response = request
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    usage::parse_anthropic(&response.json().await.ok()?)
 }

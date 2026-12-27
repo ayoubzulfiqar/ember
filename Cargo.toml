@@ -32,6 +32,7 @@ r2d2_sqlite = "0.25"
 # CLI + config
 clap = { version = "4", features = ["derive", "env"] }
 globset = "0.4"
+regex = "1"
 
 # Logging
 tracing = "0.1"

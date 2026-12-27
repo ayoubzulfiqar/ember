@@ -101,7 +101,15 @@ pub(crate) fn decide_compatible(
 
     let last_model = session.last_model().filter(|model| compatible(model));
     let model_ttl = ttl.for_model(last_model.as_deref().unwrap_or(requested_model));
-    if gap <= model_ttl {
+    let warm_until = session
+        .warm_until
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let warm = if warm_until > 0 && last_model.is_some() {
+        now_unix_nanos <= warm_until
+    } else {
+        gap <= model_ttl
+    };
+    if warm {
         let model = if cfg.cache_aware.keep_warm {
             last_model
                 .map(|m| m.to_string())

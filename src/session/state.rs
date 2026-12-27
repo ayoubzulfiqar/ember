@@ -23,8 +23,7 @@ pub struct CachedSession {
     pub last_turn_cold_miss_usd: AtomicU64,
     pub last_accounting: RwLock<AccountingStatus>,
     pub last_compacted: AtomicBool,
-    pub last_system_prompt: RwLock<Option<serde_json::Value>>,
-    pub last_first_user_msg: RwLock<Option<serde_json::Value>>,
+    pub(crate) request_generation: AtomicU64,
 }
 
 impl CachedSession {
@@ -47,8 +46,7 @@ impl CachedSession {
             last_turn_cold_miss_usd: AtomicU64::new(0f64.to_bits()),
             last_accounting: RwLock::new(AccountingStatus::Legacy),
             last_compacted: AtomicBool::new(false),
-            last_system_prompt: RwLock::new(None),
-            last_first_user_msg: RwLock::new(None),
+            request_generation: AtomicU64::new(0),
         }
     }
 
@@ -77,8 +75,7 @@ impl CachedSession {
             last_turn_cold_miss_usd: AtomicU64::new(0f64.to_bits()),
             last_accounting: RwLock::new(AccountingStatus::Legacy),
             last_compacted: AtomicBool::new(false),
-            last_system_prompt: RwLock::new(None),
-            last_first_user_msg: RwLock::new(None),
+            request_generation: AtomicU64::new(0),
         }
     }
 
@@ -125,7 +122,14 @@ impl CachedSession {
     }
 
     pub fn set_last_turn_at_nanos(&self, nanos: u64) {
-        self.last_turn_at.store(nanos, Ordering::Relaxed);
+        let previous = self.last_turn_at.swap(nanos, Ordering::Relaxed);
+        let warm_until = self.warm_until.load(Ordering::Relaxed);
+        if warm_until > 0 {
+            self.warm_until.store(
+                nanos.saturating_add(warm_until.saturating_sub(previous)),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     pub fn last_model(&self) -> Option<Arc<str>> {

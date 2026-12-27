@@ -318,6 +318,9 @@ async fn test_compaction_trigger_and_bypass() {
     // Main call returns normal anthropic JSON
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"model": "claude-sonnet-4-5"}),
+        ))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "application/json")
@@ -326,15 +329,16 @@ async fn test_compaction_trigger_and_bypass() {
         .mount(&mock)
         .await;
 
-    // Compaction summary call uses gemini/hydrogen
+    // Summarize through the same approved Anthropic upstream.
     Mock::given(method("POST"))
-        .and(path("/v1beta/models/hydrogen:generateContent"))
+        .and(path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({"model": "claude-haiku-test"})))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "application/json")
                 .set_body_string(json!({
-                    "candidates": [{"content": {"parts": [{"text": "## Decisions\nKeep router.rs pure. file: src/router.rs"}]}}],
-                    "usageMetadata": {"promptTokenCount": 5000, "cachedContentTokenCount": 0, "candidatesTokenCount": 120}
+                    "content": [{"type": "text", "text": "## Decisions\nKeep router.rs pure. file: src/router.rs"}],
+                    "usage": {"input_tokens": 5000, "output_tokens": 120}
                 }).to_string()),
         )
         .mount(&mock)
@@ -347,7 +351,7 @@ async fn test_compaction_trigger_and_bypass() {
     cfg.compaction.trigger_tokens = 1000;
     cfg.compaction.target_tokens = 200;
     cfg.compaction.preserve_tokens = 100;
-    cfg.compaction.summary_model = "gemini/hydrogen".into();
+    cfg.compaction.summary_model = "anthropic/claude-haiku-test".into();
 
     let srv = TestServer::start_in_memory(cfg).await;
     let big_body = json!({
@@ -434,6 +438,7 @@ async fn test_keepalive_schedule_and_cancel() {
         .json(&json!({
             "model": "claude-sonnet-4-5",
             "system": "You are helpful",
+            "cache_control": {"type": "ephemeral"},
             "messages": [{"role": "user", "content": "Long session"}]
         }))
         .send()

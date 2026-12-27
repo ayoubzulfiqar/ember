@@ -702,14 +702,19 @@ async fn handle_tracked_post(
         "handling tracked request"
     );
 
-    // Cancel any active keepalive immediately when a new user request arrives.
-    state.keepalive.cancel(&session_id);
-
     // 4. Load session from DashMap (or SQLite once on miss)
     let (session, existed) = state
         .cache
         .get_or_load(&key, &state.store, &state.write_behind)
         .await?;
+    let generation = {
+        let _guard = state.cache.lock_session(&session_id).await;
+        state.keepalive.cancel(&session_id);
+        session
+            .request_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    };
     let pause_seconds = if existed && session.turn_count() > 0 {
         let gap_nanos = now_nanos.saturating_sub(session.last_turn_at_nanos());
         Some(gap_nanos as f64 / 1e9)
@@ -774,28 +779,37 @@ async fn handle_tracked_post(
         name: cfg.project.name.clone(),
         ts_ms: now_ms,
     };
-    // 8. Compaction check (opt-in, bypassable via X-Ember-No-Compact)
+    // Only estimate context size when compaction could apply.
     let no_compact = header_truthy(&headers, X_EMBER_NO_COMPACT);
-    let est_tokens = compaction::estimate_request_tokens(&parsed_body);
     let mut compacted = false;
     let mut compaction_cost_usd = 0.0;
-    if !no_compact && compaction::should_compact(&cfg.compaction, session.turn_count(), est_tokens)
+    let turn_count = session.turn_count();
+    if !no_compact
+        && cfg.compaction.enabled
+        && turn_count >= 3
+        && compaction::should_compact(
+            &cfg.compaction,
+            turn_count,
+            compaction::estimate_request_tokens(&parsed_body),
+        )
     {
-        let target_json = modified_json.as_ref().unwrap_or(&parsed_body);
+        let target = modified_json.as_ref().unwrap_or(&parsed_body);
         if let Some(outcome) = compaction::compact_request(
             &state.client,
             &cfg,
-            target_json,
-            get_header_ci(&headers, "authorization"),
-            get_header_ci(&headers, "x-api-key")
-                .or_else(|| get_header_ci(&headers, "x-goog-api-key")),
+            &state.config.load(),
+            target,
+            (&selected.id, provider.base_url(), provider.name()),
+            &headers,
         )
         .await
         {
-            compacted = true;
+            if let Some(body) = outcome.new_body {
+                compacted = true;
+                outbound_body = Bytes::from(body);
+                modified_json = None;
+            }
             compaction_cost_usd = outcome.cost_usd;
-            outbound_body = Bytes::from(outcome.new_body);
-            modified_json = None;
             record_compaction(
                 &state,
                 &session,
@@ -812,9 +826,9 @@ async fn handle_tracked_post(
         }
     }
 
-    if let Some(mj) = modified_json {
-        if let Ok(vec) = serde_json::to_vec(&mj) {
-            outbound_body = Bytes::from(vec);
+    if let Some(json) = modified_json {
+        if let Ok(bytes) = serde_json::to_vec(&json) {
+            outbound_body = Bytes::from(bytes);
         }
     }
 
@@ -834,6 +848,26 @@ async fn handle_tracked_post(
         provider.endpoint_for(endpoint_path)
     };
 
+    let keepalive_request = if provider.name() == "anthropic"
+        && cfg.keepalive.enabled
+        && cfg
+            .keepalive
+            .providers
+            .iter()
+            .any(|name| name == "anthropic" || name == &selected.id)
+        && !header_truthy(&headers, X_EMBER_NO_KEEPALIVE)
+    {
+        crate::keepalive::replay_body(&outbound_body).map(|payload| {
+            let mut request =
+                copy_passthrough_headers(state.client.post(&url).json(&payload), &headers);
+            if !headers.contains_key("anthropic-version") {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            request
+        })
+    } else {
+        None
+    };
     // 10. Forward request verbatim headers (never log secrets)
     let mut req = state.client.post(&url);
     req = copy_passthrough_headers(req, &headers);
@@ -868,23 +902,10 @@ async fn handle_tracked_post(
             .map_err(|error| ProxyError::Internal(error.into()));
     }
 
-    // Save prompt prefix for Anthropic keepalive.
-    if let Some(sys) = parsed_body.get("system") {
-        *session.last_system_prompt.write() = Some(sys.clone());
-    }
-    if let Some(msgs) = parsed_body.get("messages").and_then(|v| v.as_array()) {
-        if let Some(first_user) = msgs
-            .iter()
-            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        {
-            *session.last_first_user_msg.write() = Some(first_user.clone());
-        }
-    }
-
-    let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
-    let no_keepalive = header_truthy(&headers, X_EMBER_NO_KEEPALIVE);
-    let auth_header = get_header_ci(&headers, "authorization").map(String::from);
-    let api_key_header = get_header_ci(&headers, "x-api-key").map(String::from);
+    let ttl_nanos = ttl_registry
+        .for_model(&model_used)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64;
 
     let upstream_is_json = content_type
         .as_ref()
@@ -938,13 +959,11 @@ async fn handle_tracked_post(
                     decision_str,
                     prediction,
                     compacted,
-                    compaction_cost_usd,
                     derived_from_body,
-                    now_unix_nanos(),
+                    now_nanos,
                     ttl_nanos,
-                    no_keepalive,
-                    auth_header,
-                    api_key_header,
+                    generation,
+                    keepalive_request,
                 )
                 .await
                 .map_err(std::io::Error::other)?;
@@ -963,7 +982,6 @@ async fn handle_tracked_post(
             .ok()
             .and_then(|j| provider.parse_usage(&j));
 
-        let finalize_nanos = now_unix_nanos();
         let turn_cost = finalize_turn(
             &state,
             &session,
@@ -980,13 +998,11 @@ async fn handle_tracked_post(
             decision.as_decision_str(),
             decision.prediction_str(),
             compacted,
-            compaction_cost_usd,
             derived_from_body,
-            finalize_nanos,
+            now_nanos,
             ttl_nanos,
-            no_keepalive,
-            auth_header,
-            api_key_header,
+            generation,
+            keepalive_request,
         )
         .await?;
 
@@ -1062,13 +1078,11 @@ async fn finalize_turn(
     route_decision: &str,
     cache_prediction: &str,
     compacted: bool,
-    _compaction_cost_usd: f64,
     derived_from_body: bool,
-    now_nanos: u64,
+    started_at_nanos: u64,
     ttl_nanos: u64,
-    no_keepalive: bool,
-    auth_header: Option<String>,
-    api_key_header: Option<String>,
+    generation: u64,
+    keepalive_request: Option<reqwest::RequestBuilder>,
 ) -> anyhow::Result<Option<cost::TurnCost>> {
     let pricing = cost::lookup_pricing(&cfg.pricing, model_used);
     let accounting_status = match (&usage, &pricing) {
@@ -1087,7 +1101,10 @@ async fn finalize_turn(
     if !is_current_session(state, session) {
         return Ok(cost);
     }
-    let now_nanos = now_nanos.max(session.last_turn_at_nanos().saturating_add(1));
+    let now_nanos = now_unix_nanos().max(session.last_turn_at_nanos().saturating_add(1));
+    let warm_remaining = started_at_nanos
+        .saturating_add(ttl_nanos)
+        .saturating_sub(now_nanos);
     let ts_ms = (now_nanos / 1_000_000) as i64;
     let mut snapshot = session.snapshot();
     snapshot.last_turn_at = ts_ms;
@@ -1098,7 +1115,8 @@ async fn finalize_turn(
     snapshot.total_cost_usd += turn_cost.total_usd;
     snapshot.cold_miss_usd += turn_cost.cold_miss_usd;
     snapshot.warm_model = Some(model_used.to_owned());
-    snapshot.warm_until_unix = Some((now_nanos.saturating_add(ttl_nanos) / 1_000_000_000) as i64);
+    snapshot.warm_until_unix =
+        Some((now_nanos.saturating_add(warm_remaining) / 1_000_000_000) as i64);
     state
         .write_behind
         .push_batch(vec![
@@ -1134,30 +1152,26 @@ async fn finalize_turn(
         ctx_tokens,
         turn_cost.total_usd,
         turn_cost.cold_miss_usd,
-        ttl_nanos,
+        warm_remaining,
         compacted,
     );
     *session.last_accounting.write() = accounting_status;
     session.dirty.store(false, Ordering::Relaxed);
 
-    if !no_keepalive
-        && provider_name == "anthropic"
-        && accounting_status != AccountingStatus::MissingUsage
-    {
-        let sys = session.last_system_prompt.read().clone();
-        let first_user = session.last_first_user_msg.read().clone();
-        state.keepalive.schedule(
-            session_id.to_string(),
-            model_used.to_string(),
-            ctx_tokens,
-            sys,
-            first_user,
-            auth_header,
-            api_key_header,
-            Arc::clone(cfg),
-            state.client.clone(),
-            state.write_behind.clone(),
-        );
+    if session.request_generation.load(Ordering::Relaxed) == generation {
+        if let Some(request) = keepalive_request {
+            state.keepalive.schedule(
+                Arc::clone(session),
+                generation,
+                model_used.to_string(),
+                ctx_tokens,
+                request,
+                Arc::clone(cfg),
+                ttl_nanos,
+                state.cache.clone(),
+                state.write_behind.clone(),
+            );
+        }
     }
 
     Ok(cost)
