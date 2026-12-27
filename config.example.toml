@@ -3,6 +3,10 @@
 [server]
 bind = "127.0.0.1:8080"
 # admin_token = "${EMBER_ADMIN_TOKEN}"   # optional; if unset, mgmt API is localhost-only
+# proxy_token = "${EMBER_PROXY_TOKEN}"   # required for a non-loopback bind
+
+# [server.projects]
+# example = "/absolute/path/to/example"
 
 [providers.anthropic]
 base_url = "https://api.anthropic.com"

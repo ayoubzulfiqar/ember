@@ -21,7 +21,10 @@ pub async fn run(config_path: Option<&Path>, verbose: bool, json_output: bool) -
         .timeout(Duration::from_secs(2))
         .build()?;
 
-    match client.get(&url).send().await {
+    match super::admin_request(client.get(&url), &cfg.server)
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             let v: Value = resp.json().await?;
             if json_output {

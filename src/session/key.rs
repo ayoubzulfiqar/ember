@@ -52,6 +52,10 @@ pub fn resolve_project(header: Option<&str>) -> (String, PathBuf) {
             return (hash, canon);
         }
     }
+    default_project()
+}
+
+pub(crate) fn default_project() -> (String, PathBuf) {
     let default_path = PathBuf::from("default");
     let mut h = Sha256::new();
     h.update(b"default");

@@ -15,6 +15,12 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
     let started = Instant::now();
     let config_store = Arc::new(ConfigStore::load_global(config_path.as_deref())?);
     let cfg = config_store.load();
+    let bind_addr = bind.unwrap_or_else(|| cfg.server.bind.clone());
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let require_proxy_token = !listener.local_addr()?.ip().is_loopback();
+    if require_proxy_token && cfg.server.resolved_proxy_token().is_none() {
+        anyhow::bail!("a non-loopback bind requires server.proxy_token or EMBER_PROXY_TOKEN");
+    }
 
     let store = SqliteStore::new(&cfg.storage.resolved_path())?;
     let session_ttl = cfg
@@ -51,7 +57,6 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         }
     });
 
-    let bind_addr = bind.unwrap_or_else(|| cfg.server.bind.clone());
     let state = AppState {
         config: config_store,
         cache: cache.clone(),
@@ -62,8 +67,7 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         started_at: started,
     };
 
-    let app = crate::proxy::build(state);
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let app = crate::proxy::build_with_proxy_auth(state, require_proxy_token);
 
     let pid_path = pid_file_path();
     if let Some(parent) = pid_path.parent() {
@@ -163,7 +167,10 @@ pub async fn run_status(config_path: Option<&Path>) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
-    match client.get(&url).send().await {
+    match super::admin_request(client.get(&url), &cfg.server)
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             let body = resp.text().await.unwrap_or_default();
             println!(

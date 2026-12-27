@@ -16,8 +16,10 @@ brew install ember/tap/ember
 curl -fsSL https://raw.githubusercontent.com/ember-proxy/ember/main/install.sh | sh
 
 # Docker
-docker run -p 8080:8080 ghcr.io/ember-proxy/ember:1.0.0
+docker run -e EMBER_PROXY_TOKEN -p 127.0.0.1:8080:8080 ghcr.io/ember-proxy/ember:1.0.0
 ```
+
+For Docker, set `EMBER_PROXY_TOKEN` before starting the container and send it in `X-Ember-Proxy-Token` on model requests.
 
 ## Quick Start
 

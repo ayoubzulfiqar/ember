@@ -8,6 +8,7 @@ use crate::providers::gemini::GeminiProvider;
 use crate::providers::openai::OpenAiProvider;
 use crate::providers::usage::Usage;
 use crate::providers::Provider;
+use crate::proxy::access::{token_matches, ProjectAccess};
 use crate::proxy::errors::ProxyError;
 use crate::proxy::headers::*;
 use crate::proxy::sse;
@@ -28,7 +29,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -75,15 +76,15 @@ fn check_admin_auth(
     if let Some(expected) = cfg.server.resolved_admin_token() {
         let auth = get_header_ci(headers, "authorization").unwrap_or("");
         let bearer = auth.strip_prefix("Bearer ").unwrap_or("");
-        if bearer != expected {
+        if !token_matches(&expected, bearer) {
             return Err(ProxyError::Unauthorized);
         }
         return Ok(());
     }
-    if let Some(ConnectInfo(addr)) = connect_info {
-        if !addr.ip().is_loopback() {
-            return Err(ProxyError::Unauthorized);
-        }
+    if cfg.server.admin_token.is_some()
+        || !connect_info.is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback())
+    {
+        return Err(ProxyError::Unauthorized);
     }
     Ok(())
 }
@@ -453,35 +454,66 @@ fn resolve_provider_adapter(
     }
 }
 
-pub async fn anthropic_messages(
+pub(super) async fn anthropic_messages(
     State(state): State<AppState>,
+    Extension(project_access): Extension<ProjectAccess>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
     let provider = resolve_provider_adapter(&state.config.load(), &headers, "anthropic");
-    handle_tracked_post(state, headers, body, provider, "/v1/messages", None).await
+    handle_tracked_post(
+        state,
+        project_access,
+        headers,
+        body,
+        provider,
+        "/v1/messages",
+        None,
+    )
+    .await
 }
 
-pub async fn openai_chat(
+pub(super) async fn openai_chat(
     State(state): State<AppState>,
+    Extension(project_access): Extension<ProjectAccess>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
     let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai");
-    handle_tracked_post(state, headers, body, provider, "/v1/chat/completions", None).await
+    handle_tracked_post(
+        state,
+        project_access,
+        headers,
+        body,
+        provider,
+        "/v1/chat/completions",
+        None,
+    )
+    .await
 }
 
-pub async fn openai_responses(
+pub(super) async fn openai_responses(
     State(state): State<AppState>,
+    Extension(project_access): Extension<ProjectAccess>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
     let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai");
-    handle_tracked_post(state, headers, body, provider, "/v1/responses", None).await
+    handle_tracked_post(
+        state,
+        project_access,
+        headers,
+        body,
+        provider,
+        "/v1/responses",
+        None,
+    )
+    .await
 }
 
-pub async fn gemini_generate(
+pub(super) async fn gemini_generate(
     State(state): State<AppState>,
+    Extension(project_access): Extension<ProjectAccess>,
     headers: HeaderMap,
     Path(model_action): Path<String>,
     body: Bytes,
@@ -503,6 +535,7 @@ pub async fn gemini_generate(
     };
     handle_tracked_post(
         state,
+        project_access,
         headers,
         body,
         provider,
@@ -573,6 +606,7 @@ fn maybe_capture_response(provider: &str, session_id: &str, ext: &str, data: &[u
 
 async fn handle_tracked_post(
     state: AppState,
+    project_access: ProjectAccess,
     headers: HeaderMap,
     body: Bytes,
     provider: Arc<dyn Provider>,
@@ -589,7 +623,11 @@ async fn handle_tracked_post(
 
     // 1. Project & agent resolution (case-insensitive header → combined → env → default)
     let proj_hdr = get_header_ci(&headers, X_EMBER_PROJECT).or(combined.project.as_deref());
-    let (proj_hash, proj_path) = resolve_project(proj_hdr);
+    let (proj_hash, proj_path) = match &project_access {
+        ProjectAccess::Local => resolve_project(proj_hdr),
+        ProjectAccess::Registered(path) => resolve_project(path.to_str()),
+        ProjectAccess::Global => crate::session::key::default_project(),
+    };
     let agent_hdr = get_header_ci(&headers, X_EMBER_AGENT).or(combined.agent.as_deref());
     let agent = resolve_agent(agent_hdr);
 
@@ -649,7 +687,10 @@ async fn handle_tracked_post(
     };
 
     // 5. Resolve 6-layer config (cached by project_dir, agent, model)
-    let cfg = state.config.resolve(&proj_path, &agent, &requested_model);
+    let cfg = match project_access {
+        ProjectAccess::Global => state.config.load(),
+        _ => state.config.resolve(&proj_path, &agent, &requested_model),
+    };
     let ttl_registry = TtlRegistry::from_config(&cfg.cache_ttl);
 
     // 6. Pure cache-aware routing decision

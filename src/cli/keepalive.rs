@@ -8,7 +8,10 @@ pub async fn status() -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
-    match client.get(&url).send().await {
+    match super::admin_request(client.get(&url), &cfg.server)
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             let v: serde_json::Value = resp.json().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);

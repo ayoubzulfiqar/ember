@@ -159,7 +159,10 @@ pub async fn run(
     let pid = std::fs::read_to_string(pid_file_path())
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
-    match daemon_client.get(&health_url).send().await {
+    match super::admin_request(daemon_client.get(&health_url), &cfg.server)
+        .send()
+        .await
+    {
         Ok(r) if r.status().is_success() => {
             let v: serde_json::Value = r.json().await.unwrap_or_default();
             let up_ms = v.get("uptime_ms").and_then(|x| x.as_u64()).unwrap_or(0);

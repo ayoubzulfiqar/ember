@@ -137,28 +137,24 @@ pub fn layer_paths(
     agent: &str,
     model: &str,
 ) -> Vec<PathBuf> {
-    let mut paths = vec![
-        // Layer 2: global default
-        global_config_path.to_path_buf(),
-        // Layer 3: global x agent
-        global_home.join("agents").join(format!("{agent}.toml")),
-        // Layer 4: project
-        project_dir.join(".ember").join("config.toml"),
-        // Layer 5: project x agent
-        project_dir
-            .join(".ember")
-            .join("agents")
-            .join(format!("{agent}.toml")),
-    ];
+    let mut paths = vec![global_config_path.to_path_buf()];
+    if valid_layer_component(agent) {
+        paths.push(global_home.join("agents").join(format!("{agent}.toml")));
+    }
+    let project_config = project_dir.join(".ember");
+    paths.push(project_config.join("config.toml"));
+    if valid_layer_component(agent) {
+        paths.push(project_config.join("agents").join(format!("{agent}.toml")));
+    }
 
-    // Layer 6: project x model (check both flat sanitized and nested provider/model.toml)
-    if !model.is_empty() {
+    // Check both flat and nested provider/model filenames for valid components.
+    if model.split('/').all(valid_layer_component) {
         let sanitized = model.replace('/', "__");
         let nested = format!("{model}.toml");
         let flat = format!("{sanitized}.toml");
-        paths.push(project_dir.join(".ember").join("models").join(nested));
+        paths.push(project_config.join("models").join(nested));
         if sanitized != model {
-            paths.push(project_dir.join(".ember").join("models").join(flat));
+            paths.push(project_config.join("models").join(flat));
         }
     }
 
@@ -182,6 +178,15 @@ pub fn resolve_config_from_paths(
     }
     cfg.validate()?;
     Ok(cfg)
+}
+
+fn valid_layer_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {

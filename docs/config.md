@@ -10,7 +10,7 @@ Ember resolves configuration across 6 layers (most specific wins):
 6. `<project>/.ember/models/<model>.toml` (or `provider__model.toml`)
 
 See [config.example.toml](../config.example.toml) for a complete template covering:
-- `[server]`: `bind`, optional `admin_token` (`${EMBER_ADMIN_TOKEN}`)
+- `[server]`: `bind`, `admin_token` (`${EMBER_ADMIN_TOKEN}`), `proxy_token` (`${EMBER_PROXY_TOKEN}`)
 - `[providers.anthropic|gemini|openai]`: `base_url`
 - `[cache_ttl]`: `enabled`, `default`, `[cache_ttl.models]` (glob patterns supported)
 - `[routing]`: `strategy = "cache_aware"`, `cold_tier_order`, `keep_warm`
@@ -18,6 +18,10 @@ See [config.example.toml](../config.example.toml) for a complete template coveri
 - `[keepalive]`: `enabled`, `providers`, `window`, `max_pings`, `min_session_tokens`
 - `[pricing."<model>"]`: `input`, `cache_read`, `cache_create`, `output`, optional `provider_type`
 - `[storage]`: `path`, `durable`, `session_ttl`, `cache_max_entries`
+
+Ember defaults to a loopback listener. Binding a non-loopback address requires a proxy token set in the global config or through `EMBER_PROXY_TOKEN`. When a token is configured, clients send it in `X-Ember-Proxy-Token` alongside their usual upstream credentials. Use a trusted HTTPS reverse proxy when requests cross a network. Management endpoints use a separate bearer token.
+
+Token-authenticated requests may select an alias from the global `[server.projects]` table through `X-Ember-Project`. Each alias maps to an absolute directory on the daemon host. Omitting the project header uses global config. All authenticated clients share access to the configured aliases.
 
 Validate or inspect effective configuration:
 

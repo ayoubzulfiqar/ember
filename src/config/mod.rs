@@ -116,6 +116,8 @@ pub struct ProjectConfig {
 pub struct ServerConfig {
     pub bind: String,
     pub admin_token: Option<String>,
+    pub proxy_token: Option<String>,
+    pub projects: BTreeMap<String, PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -123,6 +125,8 @@ impl Default for ServerConfig {
         Self {
             bind: "127.0.0.1:8080".to_string(),
             admin_token: None,
+            proxy_token: None,
+            projects: BTreeMap::new(),
         }
     }
 }
@@ -136,6 +140,17 @@ impl ServerConfig {
                 std::env::var("EMBER_ADMIN_TOKEN")
                     .ok()
                     .filter(|s| !s.is_empty())
+            })
+    }
+
+    pub fn resolved_proxy_token(&self) -> Option<String> {
+        self.proxy_token
+            .as_deref()
+            .and_then(resolve_env_ref)
+            .or_else(|| {
+                std::env::var("EMBER_PROXY_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
             })
     }
 }
@@ -387,6 +402,8 @@ pub struct ProjectFragment {
 pub struct ServerFragment {
     pub bind: Option<String>,
     pub admin_token: Option<String>,
+    pub proxy_token: Option<String>,
+    pub projects: Option<BTreeMap<String, PathBuf>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -498,6 +515,12 @@ impl Config {
             }
             if s.admin_token.is_some() {
                 self.server.admin_token = s.admin_token.clone();
+            }
+            if s.proxy_token.is_some() {
+                self.server.proxy_token = s.proxy_token.clone();
+            }
+            if let Some(projects) = &s.projects {
+                self.server.projects.extend(projects.clone());
             }
         }
         if let Some(p) = &frag.providers {
@@ -630,6 +653,11 @@ impl Config {
 
     /// Validate all fields, failing fast with clear messages.
     pub fn validate(&self) -> Result<()> {
+        for (name, path) in &self.server.projects {
+            if name.trim().is_empty() || !path.is_absolute() {
+                bail!("server.projects requires nonempty names and absolute directory paths");
+            }
+        }
         parse_duration(&self.cache_ttl.default).context("cache_ttl.default")?;
         for (pattern, dur) in &self.cache_ttl.models {
             Glob::new(pattern)
@@ -681,6 +709,9 @@ impl Config {
         let mut copy = self.clone();
         if copy.server.admin_token.is_some() {
             copy.server.admin_token = Some("[REDACTED]".to_string());
+        }
+        if copy.server.proxy_token.is_some() {
+            copy.server.proxy_token = Some("[REDACTED]".to_string());
         }
         copy
     }

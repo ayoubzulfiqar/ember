@@ -14,3 +14,13 @@ pub mod ttl;
 pub mod uninstall;
 pub mod validation;
 pub mod wrap;
+
+pub(super) fn admin_request(
+    request: reqwest::RequestBuilder,
+    config: &crate::config::ServerConfig,
+) -> reqwest::RequestBuilder {
+    match config.resolved_admin_token() {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
+}

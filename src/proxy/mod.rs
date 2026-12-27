@@ -1,17 +1,22 @@
+mod access;
 pub mod errors;
 pub mod handlers;
 pub mod headers;
 pub mod sse;
 
-use axum::routing::{get, post};
 use axum::Router;
+use axum::{
+    middleware,
+    routing::{get, post},
+};
 use handlers::AppState;
 
 pub fn build(state: AppState) -> Router {
-    Router::new()
-        // Health check
-        .route("/healthz", get(handlers::healthz))
-        // Proxy endpoints (compatible with clients)
+    build_with_proxy_auth(state, false)
+}
+
+pub fn build_with_proxy_auth(state: AppState, require_proxy_token: bool) -> Router {
+    let proxy = Router::new()
         .route("/v1/messages", post(handlers::anthropic_messages))
         .route("/v1/chat/completions", post(handlers::openai_chat))
         .route("/v1/models", get(handlers::proxy_models_get))
@@ -22,6 +27,14 @@ pub fn build(state: AppState) -> Router {
             post(handlers::gemini_generate),
         )
         .route("/v1/models/:model_action", post(handlers::gemini_generate))
+        .route_layer(middleware::from_fn_with_state(
+            (state.clone(), require_proxy_token),
+            access::authorize,
+        ));
+
+    Router::new()
+        .route("/healthz", get(handlers::healthz))
+        .merge(proxy)
         // Management endpoints
         .route("/_ember/health", get(handlers::mgmt_health))
         .route("/_ember/status", get(handlers::mgmt_status))

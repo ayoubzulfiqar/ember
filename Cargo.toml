@@ -45,6 +45,7 @@ parking_lot = "0.12"
 
 # Misc
 sha2 = "0.10"
+subtle = "2"
 hex = "0.4"
 thiserror = "1"
 anyhow = "1"

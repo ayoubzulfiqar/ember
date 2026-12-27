@@ -447,3 +447,49 @@ async fn test_keepalive_schedule_and_cancel() {
     srv.state.keepalive.cancel(&sid);
     assert!(srv.state.keepalive.active().is_empty());
 }
+
+#[tokio::test]
+async fn token_authenticated_proxy_uses_registered_project() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "usage": {"input_tokens": 10, "output_tokens": 4}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let project = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.proxy_token = Some("local-integration-test-token".into());
+    cfg.server
+        .projects
+        .insert("example".into(), project.path().to_owned());
+    cfg.providers.anthropic.base_url = upstream.uri();
+    let srv = TestServer::start_in_memory(cfg).await;
+
+    let anonymous = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .json(&json!({"model": "claude-sonnet-4-5"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let response = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .header("x-ember-proxy-token", "local-integration-test-token")
+        .header("x-ember-project", "example")
+        .json(&json!({"model": "claude-sonnet-4-5"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let hash = ember::session::key::project_hash(project.path().to_str().unwrap());
+    assert_eq!(response.headers()["x-ember-project-hash"], hash);
+    let requests = upstream.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("x-ember-proxy-token"));
+}
