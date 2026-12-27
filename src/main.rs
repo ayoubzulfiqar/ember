@@ -235,8 +235,8 @@ enum SavingsAction {
         latest: bool,
         #[arg(long)]
         project: Option<PathBuf>,
-        #[arg(long, default_value = "1h")]
-        since: String,
+        #[arg(long)]
+        since: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -437,7 +437,7 @@ async fn main() -> Result<()> {
                 current.as_deref(),
                 latest,
                 project.as_deref(),
-                &since,
+                since.as_deref(),
                 json,
             ),
         },

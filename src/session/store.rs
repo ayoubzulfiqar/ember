@@ -870,37 +870,7 @@ impl SqliteStore {
         provider: Option<&str>,
     ) -> Result<Vec<ProviderTotals>> {
         let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT provider,
-                    COUNT(*),
-                    COALESCE(SUM(input_tokens), 0),
-                    COALESCE(SUM(cache_read_tokens), 0),
-                    COALESCE(SUM(cache_create_tokens), 0),
-                    COALESCE(SUM(output_tokens), 0),
-                    COALESCE(SUM(cost_usd), 0.0),
-                    COALESCE(SUM(cold_miss_usd), 0.0),
-                    COUNT(CASE WHEN accounting_status != 'measured' THEN 1 END)
-             FROM turns
-             WHERE ts >= ?1 AND (?2 IS NULL OR provider = ?2)
-             GROUP BY provider
-             ORDER BY provider",
-        )?;
-        let rows = stmt
-            .query_map(params![since_ms, provider], |r| {
-                Ok(ProviderTotals {
-                    provider: r.get(0)?,
-                    turns: r.get(1)?,
-                    input_tokens: r.get(2)?,
-                    cache_read_tokens: r.get(3)?,
-                    cache_create_tokens: r.get(4)?,
-                    output_tokens: r.get(5)?,
-                    total_usd: r.get(6)?,
-                    cold_miss_usd: r.get(7)?,
-                    unaccounted_turns: r.get(8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        query_provider_window(&conn, since_ms, i64::MAX, None, provider)
     }
 
     /// Aggregate routing decision counts since `since_ms` (for savings report).
@@ -928,6 +898,82 @@ impl SqliteStore {
             switch_count,
             stay_cold_miss_usd,
         })
+    }
+
+    /// Read all savings fields from the same SQLite snapshot and time window.
+    pub(crate) fn query_savings_window(
+        &self,
+        project: Option<&str>,
+        from: i64,
+        to: i64,
+    ) -> Result<SavingsWindow> {
+        const WINDOW: &str = "ts >= ?1 AND ts <= ?2 AND (?3 IS NULL OR project_hash = ?3)";
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+
+        let mut window = tx.query_row(&format!(
+            "SELECT COUNT(DISTINCT session_id), COUNT(*), COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(cold_miss_usd), 0.0),
+                    COUNT(CASE WHEN accounting_status != 'measured' THEN 1 END),
+                    COUNT(CASE WHEN route_decision = 'pass_through' THEN 1 END),
+                    COUNT(CASE WHEN route_decision = 'stay' THEN 1 END),
+                    COUNT(CASE WHEN route_decision = 'switch' THEN 1 END),
+                    COALESCE(SUM(CASE WHEN route_decision = 'stay' THEN cold_miss_usd ELSE 0.0 END), 0.0)
+             FROM turns WHERE {WINDOW}"
+        ), params![from, to, project], |row| Ok(SavingsWindow {
+            sessions: row.get(0)?, turns: row.get(1)?, main_cost_usd: row.get(2)?,
+            cold_miss_usd: row.get(3)?, unaccounted_turns: row.get(4)?,
+            routes: RouteCounts {
+                pass_through: row.get(5)?, stay: row.get(6)?, switch_count: row.get(7)?, stay_cold_miss_usd: row.get(8)?,
+            },
+            ..Default::default()
+        }))?;
+
+        window.by_agent = tx
+            .prepare(&format!(
+                "SELECT agent, COUNT(DISTINCT session_id) FROM turns WHERE {WINDOW}
+             GROUP BY agent ORDER BY COUNT(DISTINCT session_id) DESC, agent"
+            ))?
+            .query_map(params![from, to, project], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        window.by_model = tx
+            .prepare(&format!(
+                "SELECT model_used, COUNT(*), COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(cold_miss_usd), 0.0),
+                    COUNT(CASE WHEN cache_read_tokens = 0 AND input_tokens > 1000 THEN 1 END)
+             FROM turns WHERE {WINDOW} GROUP BY model_used ORDER BY SUM(cost_usd) DESC, model_used"
+            ))?
+            .query_map(params![from, to, project], |row| {
+                let turns: i64 = row.get(1)?;
+                let misses: i64 = row.get(4)?;
+                Ok(ModelAttributionRow {
+                    model_used: row.get(0)?,
+                    turns,
+                    total_usd: row.get(2)?,
+                    cold_miss_usd: row.get(3)?,
+                    miss_pct: 100.0 * misses as f64 / turns as f64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        window.by_provider = query_provider_window(&tx, from, to, project, None)?;
+        for (table, total) in [
+            ("compactions", &mut window.compaction_usd),
+            ("keepalives", &mut window.keepalive_usd),
+        ] {
+            *total = tx.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(a.cost_usd), 0.0) FROM {table} AS a
+                 JOIN sessions AS s ON s.id = a.session_id
+                 WHERE a.ts >= ?1 AND a.ts <= ?2 AND (?3 IS NULL OR s.project_hash = ?3)"
+                ),
+                params![from, to, project],
+                |row| row.get(0),
+            )?;
+        }
+        tx.commit()?;
+        Ok(window)
     }
 
     /// Aggregate window totals across a project (or all projects if `None`).
@@ -966,6 +1012,62 @@ impl SqliteStore {
             last_turn_agent: None,
         })
     }
+}
+
+fn query_provider_window(
+    conn: &rusqlite::Connection,
+    from: i64,
+    to: i64,
+    project: Option<&str>,
+    provider: Option<&str>,
+) -> Result<Vec<ProviderTotals>> {
+    let mut stmt = conn.prepare(
+        "SELECT provider,
+                    COUNT(*),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_create_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(cold_miss_usd), 0.0),
+                    COUNT(CASE WHEN accounting_status != 'measured' THEN 1 END)
+             FROM turns
+             WHERE ts >= ?1 AND ts <= ?2 AND (?3 IS NULL OR project_hash = ?3)
+               AND (?4 IS NULL OR provider = ?4)
+             GROUP BY provider
+             ORDER BY provider",
+    )?;
+    let rows = stmt
+        .query_map(params![from, to, project, provider], |r| {
+            Ok(ProviderTotals {
+                provider: r.get(0)?,
+                turns: r.get(1)?,
+                input_tokens: r.get(2)?,
+                cache_read_tokens: r.get(3)?,
+                cache_create_tokens: r.get(4)?,
+                output_tokens: r.get(5)?,
+                total_usd: r.get(6)?,
+                cold_miss_usd: r.get(7)?,
+                unaccounted_turns: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Default)]
+pub(crate) struct SavingsWindow {
+    pub sessions: i64,
+    pub turns: i64,
+    pub main_cost_usd: f64,
+    pub cold_miss_usd: f64,
+    pub compaction_usd: f64,
+    pub keepalive_usd: f64,
+    pub unaccounted_turns: i64,
+    pub by_agent: Vec<(String, i64)>,
+    pub by_model: Vec<ModelAttributionRow>,
+    pub by_provider: Vec<ProviderTotals>,
+    pub routes: RouteCounts,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

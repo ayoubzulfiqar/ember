@@ -248,9 +248,38 @@ fn test_savings_snapshot_and_report_diff() {
 
     let current = capture_snapshot(&store, "after-routing", Some(ph), "1h", 3600, t1).unwrap();
     assert_eq!(current.routes.switch_count, 1);
-    let diff = compute_diff(&baseline, &current);
+    let sid = format!("{ph}:default:s1");
+    let mut other_session = store.load_session(&sid).unwrap().unwrap();
+    other_session.id = "other:unrelated:session".into();
+    other_session.agent = "unrelated".into();
+    other_session.project_hash = "other".into();
+    store
+        .upsert_project("other", Path::new("/tmp/other-savings"), None, t1)
+        .unwrap();
+    store.insert_session(&other_session).unwrap();
+    let mut other_turn = store.query_session_turns(&sid, 1).unwrap().remove(0);
+    other_turn.session_id = other_session.id;
+    other_turn.agent = "unrelated".into();
+    other_turn.provider = "unrelated".into();
+    other_turn.project_hash = "other".into();
+    store.insert_turns_batch(vec![other_turn]).unwrap();
+
+    let scoped = capture_snapshot(&store, "scoped", Some(ph), "1h", 3600, t1).unwrap();
+    let global = capture_snapshot(&store, "global", None, "1h", 3600, t1).unwrap();
+    assert_eq!(scoped.turns, current.turns);
+    assert_eq!(scoped.by_agent, current.by_agent);
+    assert!(scoped
+        .by_provider
+        .iter()
+        .all(|provider| provider.provider != "unrelated"));
+    assert_eq!(global.turns, scoped.turns + 1);
+    assert!(compute_diff(&global, &scoped).is_err());
+    let shorter = capture_snapshot(&store, "shorter", Some(ph), "30m", 1800, t1).unwrap();
+    assert!(compute_diff(&scoped, &shorter).is_err());
+
+    let diff = compute_diff(&baseline, &current).unwrap();
     assert!((diff.total_usd_delta - (-0.9)).abs() < 1e-6);
-    assert!(diff.est_savings_per_1000_turns > 0.0);
+    assert!(diff.est_savings_per_1000_turns.unwrap() > 0.0);
 
     let report = format_savings_report(&baseline, &current, &diff);
     assert!(report.contains("Savings Report"));

@@ -25,13 +25,15 @@ Use `ember savings snapshot` and `ember savings report` to compare two windows b
    ember savings snapshot --auto --since 1h
    ember savings report --latest
    ```
-   The first `--auto` snapshot creates `baseline`; subsequent runs create `auto-<window>` snapshots.
+   The first `--auto` snapshot for a project scope and window creates `baseline`; subsequent runs create `auto-<window>` snapshots. `--latest` chooses the most recent comparable pair.
+
+Comparisons require the same project scope and window duration. A live comparison inherits both from the baseline unless you explicitly select a scope or window. Total cost includes compaction and keepalive spend. Provider and model breakdowns show main-turn spend.
 
 ## Interpreting Results
 
-- **Total cost & Cold-miss cost:** Lower cold-miss USD confirms routing shifted cold turns away from expensive tiers.
+- **Total cost & Cold-miss cost:** Compare spend across matched workloads. Lower cold-miss cost can also reflect changes in context size, provider cache hits, or pricing.
 - **Routing decisions:** `switch` % shows how often the cache had expired past the model's TTL; high `stay` cold-miss USD suggests your configured TTL may be too optimistic (run `ember ttl suggest`).
-- **Estimated savings per 1,000 turns:** Normalized comparison when turn volume differs between windows.
+- **Estimated savings per 1,000 turns:** The difference in each window’s average cost per turn, scaled to 1,000 turns. Ember reports it only when both windows contain turns with complete usage and pricing.
 
 ## Common Pitfalls
 
