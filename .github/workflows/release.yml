@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -14,27 +14,37 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package Unix tarball
         if: runner.os != 'Windows'
         run: |
-          tar -C target/${{ matrix.target }}/release -czf ember-${{ matrix.target }}.tar.gz ember
-          sha256sum ember-${{ matrix.target }}.tar.gz > ember-${{ matrix.target }}.tar.gz.sha256 2>/dev/null || shasum -a 256 ember-${{ matrix.target }}.tar.gz > ember-${{ matrix.target }}.tar.gz.sha256
+          archive="ember-${RELEASE_TARGET}.tar.gz"
+          tar -C "target/${RELEASE_TARGET}/release" -czf "$archive" ember
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          unpacked=$(mktemp -d)
+          tar -C "$unpacked" -xzf "$archive"
+          "$unpacked/ember" --version
       - name: Package Windows zip
         if: runner.os == 'Windows'
         shell: pwsh
@@ -42,6 +52,9 @@ jobs:
           Compress-Archive -Path target/${{ matrix.target }}/release/ember.exe -DestinationPath ember-${{ matrix.target }}.zip
           $hash = (Get-FileHash ember-${{ matrix.target }}.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  ember-${{ matrix.target }}.zip" | Out-File -Encoding ascii ember-${{ matrix.target }}.zip.sha256
+          Expand-Archive "ember-${{ matrix.target }}.zip" -DestinationPath smoke
+          & ./smoke/ember.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: ember-${{ matrix.target }}
@@ -49,13 +62,66 @@ jobs:
             ember-${{ matrix.target }}.tar.gz*
             ember-${{ matrix.target }}.zip*
 
-  publish:
+  homebrew:
     needs: build
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [macos-15-intel, macos-15, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+          path: archives
+      - if: runner.os == 'Linux'
+        uses: Homebrew/actions/setup-homebrew@master
+      - name: Install and test the packaged binary
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew tap-new --no-git local/ember
+          tap_dir=$(brew --repository local/ember)
+          python3 packaging/homebrew/render.py archives "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --local > "$tap_dir/Formula/ember.rb"
+          brew install local/ember/ember
+          brew test local/ember/ember
+
+  publish:
+    needs: [build, homebrew]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: archives
+      - run: python3 packaging/homebrew/render.py archives "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > archives/ember.rb
       - uses: softprops/action-gh-release@v2
         with:
-          files: ember-*
+          fail_on_unmatched_files: true
+          files: |
+            archives/ember-*
+            archives/ember.rb
+
+  container:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: image
+        run: printf 'name=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image.outputs.name }}:${{ github.ref_name }}

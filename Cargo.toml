@@ -2,7 +2,7 @@
 name = "ember"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.95"
 description = "Keep your LLM prompt cache warm — and your token bill predictable."
 license = "MIT"
 
@@ -22,7 +22,6 @@ toml = "0.8"
 bytes = "1"
 memchr = "2"
 futures = "0.3"
-eventsource-stream = "0.2"
 async-stream = "0.3"
 
 # Storage
@@ -50,7 +49,6 @@ subtle = "2"
 hex = "0.4"
 thiserror = "1"
 anyhow = "1"
-time = { version = "0.3", features = ["formatting", "parsing"] }
 dirs = "5"
 notify = "6"
 tempfile = "3"

@@ -10,16 +10,19 @@ Works with **any agent** (Claude Code, Codex CLI, Gemini CLI, Hermes, Kilo Code,
 
 ```bash
 # Homebrew (macOS / Linux)
-brew install ember/tap/ember
+brew tap-new --no-git local/ember
+curl -fsSL https://github.com/ayoubzulfiqar/ember/releases/latest/download/ember.rb \
+  -o "$(brew --repository local/ember)/Formula/ember.rb"
+brew install local/ember/ember
 
 # Shell script (Linux / macOS)
-curl -fsSL https://raw.githubusercontent.com/ember-proxy/ember/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/ember/main/install.sh | sh
 
 # Docker
-docker run -e EMBER_PROXY_TOKEN -p 127.0.0.1:8080:8080 ghcr.io/ember-proxy/ember:1.0.0
+docker run -e EMBER_PROXY_TOKEN -p 127.0.0.1:8080:8080 ghcr.io/ayoubzulfiqar/ember:v1.0.0
 ```
 
-For Docker, set `EMBER_PROXY_TOKEN` before starting the container and send it in `X-Ember-Proxy-Token` on model requests.
+Building from source requires Rust 1.95 or later. For Docker, set `EMBER_PROXY_TOKEN` before starting the container and send it in `X-Ember-Proxy-Token` on model requests.
 
 ## Quick Start
 

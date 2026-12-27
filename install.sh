@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${EMBER_REPO:-ember-proxy/ember}"
+REPO="${EMBER_REPO:-ayoubzulfiqar/ember}"
 VERSION="${EMBER_VERSION:-latest}"
 INSTALL_DIR="${EMBER_INSTALL_DIR:-/usr/local/bin}"
 
