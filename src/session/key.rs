@@ -30,7 +30,11 @@ impl SessionKey {
 /// Hash a project path (canonicalized, trailing slash stripped) to 16 lowercase hex chars.
 pub fn project_hash(path: &str) -> String {
     let canon = canonicalize_project_path(Path::new(path));
-    let raw = canon.to_string_lossy();
+    hash_canonical_project(&canon)
+}
+
+fn hash_canonical_project(project: &Path) -> String {
+    let raw = project.to_string_lossy();
     let trimmed = raw.trim_end_matches('/');
     let mut h = Sha256::new();
     h.update(trimmed.as_bytes());
@@ -41,14 +45,14 @@ pub fn project_hash(path: &str) -> String {
 pub fn resolve_project(header: Option<&str>) -> (String, PathBuf) {
     if let Some(h) = header.map(str::trim).filter(|s| !s.is_empty()) {
         let canon = canonicalize_project_path(Path::new(h));
-        let hash = project_hash(&canon.to_string_lossy());
+        let hash = hash_canonical_project(&canon);
         return (hash, canon);
     }
     if let Ok(env_proj) = std::env::var("EMBER_PROJECT") {
         let trimmed = env_proj.trim();
         if !trimmed.is_empty() {
             let canon = canonicalize_project_path(Path::new(trimmed));
-            let hash = project_hash(&canon.to_string_lossy());
+            let hash = hash_canonical_project(&canon);
             return (hash, canon);
         }
     }

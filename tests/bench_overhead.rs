@@ -217,15 +217,69 @@ async fn bench_e2e_local_overhead() {
         proxy_us.push(t1.elapsed().as_micros() as u64);
     }
 
+    let mut overhead_us: Vec<_> = direct_us
+        .iter()
+        .zip(&proxy_us)
+        .map(|(direct, proxy)| proxy.saturating_sub(*direct))
+        .collect();
     direct_us.sort_unstable();
     proxy_us.sort_unstable();
-    let p50_d = direct_us[n / 2] as f64 / 1000.0;
-    let p99_d = direct_us[(n * 99) / 100] as f64 / 1000.0;
-    let p50_p = proxy_us[n / 2] as f64 / 1000.0;
-    let p99_p = proxy_us[(n * 99) / 100] as f64 / 1000.0;
+    overhead_us.sort_unstable();
+    let p50 = n / 2;
+    let p99 = n * 99 / 100;
     println!(
-        "e2e direct: p50={p50_d:.2}ms p99={p99_d:.2}ms | proxy: p50={p50_p:.2}ms p99={p99_p:.2}ms | overhead: p50={:.2}ms p99={:.2}ms",
-        (p50_p - p50_d).max(0.0),
-        (p99_p - p99_d).max(0.0)
+        "e2e direct p50={:.2}ms p99={:.2}ms | proxy p50={:.2}ms p99={:.2}ms | paired overhead p50={:.2}ms p99={:.2}ms",
+        direct_us[p50] as f64 / 1000.0, direct_us[p99] as f64 / 1000.0,
+        proxy_us[p50] as f64 / 1000.0, proxy_us[p99] as f64 / 1000.0,
+        overhead_us[p50] as f64 / 1000.0, overhead_us[p99] as f64 / 1000.0,
+    );
+
+    let batches = futures::future::join_all((0..8).map(|worker| {
+        let proxy_url = format!("http://{addr}/v1/messages");
+        let direct_url = format!("{}/v1/messages", mock.uri());
+        let session = format!("parallel-{worker}");
+        let body = &body;
+        let client = &client;
+        async move {
+            let mut samples = Vec::with_capacity(25);
+            for _ in 0..25 {
+                let start = Instant::now();
+                client
+                    .post(&direct_url)
+                    .json(body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let direct = start.elapsed();
+                let start = Instant::now();
+                client
+                    .post(&proxy_url)
+                    .header("x-ember-project", "/tmp/bench")
+                    .header("x-ember-session", &session)
+                    .json(body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                samples.push(start.elapsed().saturating_sub(direct));
+            }
+            samples
+        }
+    }))
+    .await;
+    let mut concurrent: Vec<_> = batches.into_iter().flatten().collect();
+    concurrent.sort_unstable();
+    println!(
+        "8 concurrent clients paired proxy overhead p99={:.2}ms",
+        concurrent[concurrent.len() * 99 / 100].as_secs_f64() * 1000.0
     );
 }

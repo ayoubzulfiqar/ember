@@ -1,5 +1,5 @@
 use crate::agents::detect;
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, EffectiveConfig};
 use crate::cost;
 use crate::keepalive::KeepaliveRegistry;
 use crate::providers::anthropic::AnthropicProvider;
@@ -19,7 +19,6 @@ use crate::session::key::{resolve_agent, resolve_project, SessionKey};
 use crate::session::state::{AccountingStatus, CompactionRecord, TurnRecord};
 use crate::session::store::SqliteStore;
 use crate::session::write_behind::{StoreWrite, WriteBehind};
-use crate::ttl::TtlRegistry;
 use crate::util::{
     format_duration, infer_provider, normalize_model_name, now_unix_ms, now_unix_nanos,
     parse_duration, strip_provider_prefix,
@@ -402,8 +401,8 @@ pub async fn mgmt_ttl_list(
     connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> Result<impl IntoResponse, ProxyError> {
     check_admin_auth(&state, &headers, connect_info.as_ref())?;
-    let cfg = state.config.load();
-    let reg = TtlRegistry::from_config(&cfg.cache_ttl);
+    let config = state.config.load_effective();
+    let reg = &config.ttl;
     let models: Vec<Value> = reg
         .entries()
         .into_iter()
@@ -451,6 +450,7 @@ pub async fn mgmt_config_get(
 struct ProxyUpstream {
     id: String,
     adapter: Arc<dyn Provider>,
+    global: Arc<EffectiveConfig>,
 }
 
 impl ProxyUpstream {
@@ -463,14 +463,15 @@ impl ProxyUpstream {
 }
 
 fn resolve_provider_adapter(
-    cfg: &crate::config::Config,
+    global: Arc<EffectiveConfig>,
     headers: &HeaderMap,
     protocol: &str,
 ) -> Result<ProxyUpstream, ProxyError> {
     let name = get_header_ci(headers, X_EMBER_PROVIDER)
         .map(str::trim)
         .unwrap_or(protocol);
-    let endpoint = cfg
+    let endpoint = global
+        .config
         .providers
         .get(name)
         .ok_or_else(|| ProxyError::BadRequest("unknown upstream provider".into()))?;
@@ -488,6 +489,7 @@ fn resolve_provider_adapter(
     Ok(ProxyUpstream {
         id: name.to_owned(),
         adapter,
+        global,
     })
 }
 
@@ -497,7 +499,7 @@ pub(super) async fn anthropic_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "anthropic")?;
+    let provider = resolve_provider_adapter(state.config.load_effective(), &headers, "anthropic")?;
     handle_tracked_post(
         state,
         project_access,
@@ -516,7 +518,7 @@ pub(super) async fn openai_chat(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai")?;
+    let provider = resolve_provider_adapter(state.config.load_effective(), &headers, "openai")?;
     handle_tracked_post(
         state,
         project_access,
@@ -535,7 +537,7 @@ pub(super) async fn openai_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let mut provider = resolve_provider_adapter(&state.config.load(), &headers, "openai")?;
+    let mut provider = resolve_provider_adapter(state.config.load_effective(), &headers, "openai")?;
     provider.adapter =
         Arc::new(OpenAiProvider::new(provider.adapter.base_url().to_owned()).for_responses());
     handle_tracked_post(
@@ -564,7 +566,7 @@ pub(super) async fn gemini_generate(
     Path(model_action): Path<String>,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "gemini")?;
+    let provider = resolve_provider_adapter(state.config.load_effective(), &headers, "gemini")?;
     let (model, is_stream) = if let Some(m) = model_action.strip_suffix(":streamGenerateContent") {
         (m.to_string(), true)
     } else if let Some(m) = model_action.strip_suffix(":generateContent") {
@@ -605,8 +607,8 @@ pub async fn proxy_embeddings(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let cfg = state.config.load();
-    let provider = resolve_provider_adapter(&cfg, &headers, "openai")?;
+    let cfg = state.config.load_effective();
+    let provider = resolve_provider_adapter(cfg, &headers, "openai")?;
     let url = provider.adapter.endpoint_for("/v1/embeddings");
     passthrough_request(
         &state.client,
@@ -622,11 +624,11 @@ pub async fn proxy_models_get(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ProxyError> {
-    let cfg = state.config.load();
+    let cfg = state.config.load_effective();
     let is_anthropic =
         headers.contains_key("x-api-key") || headers.contains_key("anthropic-version");
     let protocol = if is_anthropic { "anthropic" } else { "openai" };
-    let provider = resolve_provider_adapter(&cfg, &headers, protocol)?;
+    let provider = resolve_provider_adapter(cfg, &headers, protocol)?;
     let url = provider.adapter.endpoint_for("/v1/models");
     passthrough_request(&state.client, reqwest::Method::GET, &url, &headers, None).await
 }
@@ -668,9 +670,22 @@ async fn handle_tracked_post(
     // 1. Project & agent resolution (case-insensitive header → combined → env → default)
     let proj_hdr = get_header_ci(&headers, X_EMBER_PROJECT).or(combined.project.as_deref());
     let (proj_hash, proj_path) = match &project_access {
-        ProjectAccess::Local => resolve_project(proj_hdr),
-        ProjectAccess::Registered(path) => resolve_project(path.to_str()),
         ProjectAccess::Global => crate::session::key::default_project(),
+        ProjectAccess::Local
+            if proj_hdr.is_none() && std::env::var_os("EMBER_PROJECT").is_none() =>
+        {
+            crate::session::key::default_project()
+        }
+        access => {
+            let path = match access {
+                ProjectAccess::Local => proj_hdr.map(str::to_owned),
+                ProjectAccess::Registered(path) => Some(path.to_string_lossy().into_owned()),
+                ProjectAccess::Global => unreachable!(),
+            };
+            tokio::task::spawn_blocking(move || resolve_project(path.as_deref()))
+                .await
+                .map_err(|error| ProxyError::Internal(error.into()))?
+        }
     };
     let agent_hdr = get_header_ci(&headers, X_EMBER_AGENT).or(combined.agent.as_deref());
     let agent = resolve_agent(agent_hdr);
@@ -739,11 +754,22 @@ async fn handle_tracked_post(
     };
 
     // 5. Resolve 6-layer config (cached by project_dir, agent, model)
-    let cfg = match project_access {
-        ProjectAccess::Global => state.config.load(),
-        _ => state.config.resolve(&proj_path, &agent, &requested_model),
+    let effective = match project_access {
+        ProjectAccess::Global => Arc::clone(&selected.global),
+        _ => {
+            state
+                .config
+                .resolve_request_from(
+                    Arc::clone(&selected.global),
+                    &proj_path,
+                    &agent,
+                    &requested_model,
+                )
+                .await
+        }
     };
-    let ttl_registry = TtlRegistry::from_config(&cfg.cache_ttl);
+    let cfg = Arc::clone(&effective.config);
+    let ttl_registry = &effective.ttl;
 
     // 6. Pure cache-aware routing decision
     let no_route = header_truthy(&headers, X_EMBER_NO_ROUTE);
@@ -762,7 +788,7 @@ async fn handle_tracked_post(
             .and(existed.then_some(session.as_ref()));
         router::decide_compatible(
             &cfg.routing,
-            &ttl_registry,
+            ttl_registry,
             routed_session,
             &requested_model,
             now_nanos,
@@ -813,7 +839,7 @@ async fn handle_tracked_post(
         if let Some(outcome) = compaction::compact_request(
             &state.client,
             &cfg,
-            &state.config.load(),
+            &selected.global.config,
             target,
             (&selected.id, provider.base_url(), provider.name()),
             &headers,

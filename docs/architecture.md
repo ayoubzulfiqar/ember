@@ -1,9 +1,9 @@
 # Ember Architecture
 
-Ember uses a strict three-store split so the request hot path stays below 3ms p99:
+Ember separates session state, configuration, and accounting. The local proxy benchmark targets a p99 overhead below 3 ms.
 
 1. **In-memory state (`DashMap`):** `SessionCache` holds `Arc<CachedSession>` entries keyed by `(project_hash, agent, conversation_id)`. Counters (`last_turn_at`, `context_tokens`, `turn_count`, `total_cost_usd`, `cold_miss_usd`) use lock-free atomics (`f64` stored as `u64` bits).
-2. **Configuration (`ArcSwap` + `LayerCache`):** Global config lives in `ArcSwap<Config>` for lock-free reads. Per-request 6-layer overrides (compiled defaults -> global -> global×agent -> project -> project×agent -> project×model) are cached in `DashMap` with mtime invalidation and `notify` watching.
+2. **Configuration (`ArcSwap` + `LayerCache`):** A validated global snapshot contains the configuration and compiled TTL rules. The bounded project cache holds those together for each project, agent, and model. Misses load on blocking workers. Hits use the cached snapshot while a background worker checks changed files at most once per second per entry.
 3. **Persistence (SQLite via `r2d2_sqlite` + `WriteBehind`):** A 4-connection WAL-mode SQLite pool stores `projects`, `sessions`, `turns`, `compactions`, and `keepalives`. A single writer consumes a bounded queue in order. Each turn's dependent records commit together. The default mode waits for queue space, and `storage.durable = true` waits for SQLite to commit before returning a JSON response or forwarding the stream's completion.
 
 ## Request Lifecycle

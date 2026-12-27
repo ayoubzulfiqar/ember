@@ -150,3 +150,62 @@ fn test_layer_cache_invalidates_on_mtime_change() {
     let c2 = cache.resolve(&base, &global, proj.path(), "default", "gemini/helium");
     assert_eq!(c2.cache_ttl.models["gemini/helium"], "45s");
 }
+
+#[tokio::test]
+async fn request_uses_compiled_config_and_refreshes_changed_layers() {
+    use std::sync::Arc;
+
+    let global = tempfile::tempdir().unwrap();
+    let config_path = global.path().join("default-config.toml");
+    std::fs::write(&config_path, "[cache_ttl]\ndefault = \"200s\"\n").unwrap();
+    let store = ConfigStore::load_global(Some(&config_path)).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_config = project.path().join(".ember/config.toml");
+    std::fs::create_dir(project_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &project_config,
+        "[cache_ttl.models]\n\"openai/gpt-4o\" = \"33s\"\n",
+    )
+    .unwrap();
+    let first = store
+        .resolve_request(project.path(), "agent", "openai/gpt-4o")
+        .await;
+    assert_eq!(
+        first.ttl.for_model("openai/gpt-4o"),
+        Duration::from_secs(33)
+    );
+    assert_eq!(first.ttl.default_ttl(), Duration::from_secs(200));
+    std::fs::write(
+        &project_config,
+        "[cache_ttl.models]\n\"openai/gpt-4o\" = \"34s\"\n",
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &store
+            .resolve_request(project.path(), "agent", "openai/gpt-4o")
+            .await
+    ));
+
+    let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let settings = store
+                .resolve_request(project.path(), "agent", "openai/gpt-4o")
+                .await;
+            if settings.ttl.for_model("openai/gpt-4o") == Duration::from_secs(34) {
+                break settings;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!Arc::ptr_eq(&first, &refreshed));
+
+    std::fs::write(&config_path, "[cache_ttl]\ndefault = \"invalid\"\n").unwrap();
+    assert!(store.reload().is_err());
+    let settings = store
+        .resolve_request(project.path(), "agent", "openai/gpt-4o")
+        .await;
+    assert_eq!(settings.ttl.default_ttl(), Duration::from_secs(200));
+}

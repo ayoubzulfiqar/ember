@@ -752,9 +752,24 @@ pub fn load_fragment(path: &Path) -> Result<ConfigFragment> {
     toml::from_str(&raw).with_context(|| format!("failed to parse TOML in {}", path.display()))
 }
 
+pub struct EffectiveConfig {
+    pub config: Arc<Config>,
+    pub ttl: crate::ttl::TtlRegistry,
+}
+
+impl EffectiveConfig {
+    fn new(config: Config) -> Self {
+        let ttl = crate::ttl::TtlRegistry::from_config(&config.cache_ttl);
+        Self {
+            config: Arc::new(config),
+            ttl,
+        }
+    }
+}
+
 /// Lock-free config store backed by `ArcSwap`.
 pub struct ConfigStore {
-    inner: ArcSwap<Config>,
+    inner: ArcSwap<EffectiveConfig>,
     path: PathBuf,
     layer_cache: Arc<layers::LayerCache>,
 }
@@ -762,7 +777,7 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn new(config: Config, path: PathBuf) -> Self {
         Self {
-            inner: ArcSwap::from_pointee(config),
+            inner: ArcSwap::from_pointee(EffectiveConfig::new(config)),
             path,
             layer_cache: Arc::new(layers::LayerCache::new()),
         }
@@ -778,7 +793,33 @@ impl ConfigStore {
 
     /// Lock-free load (~20ns).
     pub fn load(&self) -> Arc<Config> {
+        Arc::clone(&self.inner.load().config)
+    }
+
+    pub fn load_effective(&self) -> Arc<EffectiveConfig> {
         self.inner.load_full()
+    }
+
+    pub async fn resolve_request(
+        &self,
+        project: &Path,
+        agent: &str,
+        model: &str,
+    ) -> Arc<EffectiveConfig> {
+        self.resolve_request_from(self.load_effective(), project, agent, model)
+            .await
+    }
+
+    pub(crate) async fn resolve_request_from(
+        &self,
+        base: Arc<EffectiveConfig>,
+        project: &Path,
+        agent: &str,
+        model: &str,
+    ) -> Arc<EffectiveConfig> {
+        self.layer_cache
+            .resolve_request(base, project, agent, model)
+            .await
     }
 
     /// Path to the global config file.
@@ -795,13 +836,13 @@ impl ConfigStore {
     pub fn resolve(&self, project_dir: &Path, agent: &str, model: &str) -> Arc<Config> {
         let base = self.load();
         self.layer_cache
-            .resolve(&base, &self.path, project_dir, agent, model)
+            .resolve_now(&base, project_dir, agent, model)
     }
 
     /// Re-read and validate global config, swapping atomically only if valid.
     pub fn reload(&self) -> Result<()> {
         let next = Config::load(Some(&self.path))?;
-        self.inner.store(Arc::new(next));
+        self.inner.store(Arc::new(EffectiveConfig::new(next)));
         self.layer_cache.invalidate_all();
         tracing::info!(path = %self.path.display(), "config reloaded");
         Ok(())

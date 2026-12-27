@@ -1,22 +1,33 @@
-use crate::config::{load_fragment, Config};
+use crate::config::{load_fragment, Config, EffectiveConfig};
 use crate::util::ember_home;
-use dashmap::DashMap;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::Mutex;
+
+const MAX_ENTRIES: usize = 512;
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const REFRESH_SHARDS: usize = 16;
 
 type LayerKey = (PathBuf, String, String);
+type FileState = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 
+#[derive(Clone)]
 struct CachedEntry {
-    config: Arc<Config>,
-    files: Vec<(PathBuf, Option<SystemTime>)>,
+    settings: Arc<EffectiveConfig>,
+    base: Arc<EffectiveConfig>,
+    files: Arc<FileState>,
+    checked_at: Instant,
 }
 
-/// Caches 6-layer resolved configs keyed by `(project_dir, agent, model)`
-/// and invalidates entries when any backing file's mtime changes.
+/// Resolved project settings and their compiled TTL rules.
 pub struct LayerCache {
-    entries: DashMap<LayerKey, CachedEntry>,
+    entries: RwLock<HashMap<LayerKey, CachedEntry>>,
     global_home: PathBuf,
+    refresh_locks: [Arc<Mutex<()>>; REFRESH_SHARDS],
 }
 
 impl Default for LayerCache {
@@ -27,23 +38,22 @@ impl Default for LayerCache {
 
 impl LayerCache {
     pub fn new() -> Self {
-        Self {
-            entries: DashMap::new(),
-            global_home: ember_home(),
-        }
+        Self::with_global_home(ember_home())
     }
 
     pub fn with_global_home(global_home: PathBuf) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: RwLock::new(HashMap::new()),
             global_home,
+            refresh_locks: std::array::from_fn(|_| Arc::new(Mutex::new(()))),
         }
     }
 
     pub fn invalidate_all(&self) {
-        self.entries.clear();
+        self.entries.write().clear();
     }
 
+    /// Resolve immediately from disk for synchronous callers.
     pub fn resolve(
         &self,
         base: &Config,
@@ -52,81 +62,141 @@ impl LayerCache {
         agent: &str,
         model: &str,
     ) -> Arc<Config> {
-        let key = (
-            project_dir.to_path_buf(),
-            agent.to_string(),
-            model.to_string(),
-        );
-
-        if let Some(existing) = self.entries.get(&key) {
-            let stale = existing
-                .files
-                .iter()
-                .any(|(path, mtime)| file_mtime(path) != *mtime);
-            if !stale {
-                return Arc::clone(&existing.config);
-            }
+        if global_config_path.is_file() {
+            return resolve_config_from_paths(
+                &self.global_home,
+                global_config_path,
+                project_dir,
+                agent,
+                model,
+            )
+            .map(Arc::new)
+            .unwrap_or_else(|_| Arc::new(base.clone()));
         }
+        self.resolve_now(base, project_dir, agent, model)
+    }
 
-        let paths = layer_paths(
-            &self.global_home,
-            global_config_path,
-            project_dir,
-            agent,
-            model,
-        );
-        let global_exists = file_mtime(global_config_path).is_some();
-        let mut merged = if global_exists {
-            Config::default()
-        } else {
-            base.clone()
-        };
-        let mut snapshots = Vec::with_capacity(paths.len());
+    pub(super) fn resolve_now(
+        &self,
+        base: &Config,
+        project: &Path,
+        agent: &str,
+        model: &str,
+    ) -> Arc<Config> {
+        let files = self.files_for(&(project.to_owned(), agent.to_owned(), model.to_owned()));
+        Arc::new(merge_layers(base, &files).unwrap_or_else(|_| base.clone()))
+    }
 
-        for path in paths {
-            let mtime = file_mtime(&path);
-            if mtime.is_some() {
-                match load_fragment(&path) {
-                    Ok(frag) => {
-                        merged.apply_fragment(&frag);
-                    }
-                    Err(e) => {
-                        tracing::warn!(path = %path.display(), error = %e, "ignoring invalid config layer");
-                    }
+    pub(super) async fn resolve_request(
+        self: &Arc<Self>,
+        base: Arc<EffectiveConfig>,
+        project: &Path,
+        agent: &str,
+        model: &str,
+    ) -> Arc<EffectiveConfig> {
+        let key = (project.to_path_buf(), agent.to_owned(), model.to_owned());
+        let cached = self.lookup(&key, &base);
+        let mut hasher = DefaultHasher::new();
+        if let Some(entry) = cached {
+            if entry.checked_at.elapsed() >= CHECK_INTERVAL {
+                key.hash(&mut hasher);
+                let shard = hasher.finish() as usize % REFRESH_SHARDS;
+                if let Ok(guard) = Arc::clone(&self.refresh_locks[shard]).try_lock_owned() {
+                    let layers = Arc::clone(self);
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        layers.refresh(base, key);
+                    });
                 }
             }
-            snapshots.push((path, mtime));
+            return entry.settings;
         }
 
-        if let Err(e) = merged.validate() {
-            tracing::warn!(
-                project = %project_dir.display(),
-                agent = agent,
-                model = model,
-                error = %e,
-                "layered config failed validation; falling back to base config"
-            );
-            let arc = Arc::new(base.clone());
-            self.entries.insert(
-                key,
-                CachedEntry {
-                    config: Arc::clone(&arc),
-                    files: snapshots,
-                },
-            );
-            return arc;
+        key.hash(&mut hasher);
+        let shard = hasher.finish() as usize % REFRESH_SHARDS;
+        let guard = Arc::clone(&self.refresh_locks[shard]).lock_owned().await;
+        if let Some(entry) = self.lookup(&key, &base) {
+            return entry.settings;
         }
 
-        let arc = Arc::new(merged);
-        self.entries.insert(
+        let layers = Arc::clone(self);
+        let fallback = Arc::clone(&base);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            layers.refresh(base, key)
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+
+    fn lookup(&self, key: &LayerKey, base: &Arc<EffectiveConfig>) -> Option<CachedEntry> {
+        self.entries
+            .read()
+            .get(key)
+            .filter(|entry| Arc::ptr_eq(&entry.base, base))
+            .cloned()
+    }
+
+    fn files_for(&self, (project, agent, model): &LayerKey) -> FileState {
+        layer_paths(&self.global_home, Path::new(""), project, agent, model)
+            .into_iter()
+            .skip(1)
+            .map(|path| {
+                let stamp = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
+                (path, stamp)
+            })
+            .collect()
+    }
+
+    fn refresh(&self, base: Arc<EffectiveConfig>, key: LayerKey) -> Arc<EffectiveConfig> {
+        let previous = self.lookup(&key, &base);
+        let files = self.files_for(&key);
+        let settings = match &previous {
+            Some(previous) if previous.files.as_ref() == &files => Arc::clone(&previous.settings),
+            _ if files.iter().all(|(_, stamp)| stamp.is_none()) => Arc::clone(&base),
+            _ => match merge_layers(&base.config, &files) {
+                Ok(config) => Arc::new(EffectiveConfig::new(config)),
+                Err(error) => {
+                    tracing::warn!(%error, project = %key.0.display(), "keeping previous effective config");
+                    previous.map_or_else(|| Arc::clone(&base), |entry| entry.settings)
+                }
+            },
+        };
+
+        let mut entries = self.entries.write();
+        if !entries.contains_key(&key) && entries.len() >= MAX_ENTRIES {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.checked_at)
+                .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(
             key,
             CachedEntry {
-                config: Arc::clone(&arc),
-                files: snapshots,
+                settings: Arc::clone(&settings),
+                base,
+                files: Arc::new(files),
+                checked_at: Instant::now(),
             },
         );
-        arc
+        settings
     }
+}
+
+fn merge_layers(base: &Config, files: &FileState) -> anyhow::Result<Config> {
+    let mut merged = base.clone();
+    for (path, stamp) in files {
+        if stamp.is_some() {
+            merged.apply_fragment(&load_fragment(path)?);
+        }
+    }
+    merged.validate()?;
+    Ok(merged)
 }
 
 /// Ordered list of layer 2..6 config file paths (layer 1 is compiled defaults).
@@ -187,8 +257,4 @@ fn valid_layer_component(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-fn file_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
