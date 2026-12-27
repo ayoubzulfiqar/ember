@@ -25,6 +25,8 @@ Token-authenticated requests may select an alias from the global `[server.projec
 
 Cache-aware routing can change the model within the selected upstream. A cold tier skips candidates from other provider namespaces. For custom providers, qualify a candidate with the registry key, such as `my-provider/model`. Upstream HTTP errors leave cache state unchanged.
 
+Ember omits cost headers if the response contains no usage or the model has no pricing. Turn records label these cases `missing_usage` or `missing_pricing`, and reports identify incompletely accounted turns. Records created before this tracking was added have `legacy` status.
+
 Validate or inspect effective configuration:
 
 ```bash

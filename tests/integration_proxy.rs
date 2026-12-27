@@ -599,3 +599,95 @@ async fn unfinished_anthropic_stream_reports_a_body_error() {
     let key = ember::session::key::SessionKey::new(&project_hash(project), "test", "unfinished");
     assert_eq!(srv.state.cache.get(&key).unwrap().turn_count(), 0);
 }
+
+#[tokio::test]
+async fn responses_endpoint_accounts_for_json_and_stream_usage() {
+    use wiremock::matchers::body_json;
+
+    let upstream = MockServer::start().await;
+    let usage = json!({"input_tokens": 1500, "input_tokens_details": {"cached_tokens": 1024}, "output_tokens": 150});
+    for (body, response) in [
+        (
+            json!({"model": "gpt-4o", "input": "json"}),
+            ResponseTemplate::new(200).set_body_json(json!({"usage": usage})),
+        ),
+        (
+            json!({"model": "gpt-4o", "input": "stream", "stream": true}),
+            ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "event: response.completed\ndata: {}\n\n",
+                    json!({"type": "response.completed", "response": {"usage": usage}})
+                ),
+                "text/event-stream",
+            ),
+        ),
+        (
+            json!({"model": "gpt-4o", "input": "missing"}),
+            ResponseTemplate::new(200).set_body_json(json!({"usage": null})),
+        ),
+        (
+            json!({"model": "unpriced-model", "input": "unpriced"}),
+            ResponseTemplate::new(200).set_body_json(json!({"usage": usage})),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(body_json(body))
+            .respond_with(response)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+    }
+
+    let mut config = Config::default();
+    config.providers.openai.base_url = upstream.uri();
+    let srv = TestServer::start_in_memory(config).await;
+    for (input, model, stream, status) in [
+        ("json", "gpt-4o", false, "measured"),
+        ("stream", "gpt-4o", true, "measured"),
+        ("missing", "gpt-4o", false, "missing_usage"),
+        ("unpriced", "unpriced-model", false, "missing_pricing"),
+    ] {
+        let mut body = json!({"model": model, "input": input});
+        if stream {
+            body["stream"] = json!(true);
+        }
+        let response = srv
+            .client
+            .post(format!("{}/v1/responses", srv.base_url))
+            .header("x-ember-session", input)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers().contains_key("x-ember-cost-usd"),
+            status == "measured" && !stream
+        );
+        let session = response.headers()["x-ember-session"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        response.bytes().await.unwrap();
+        let last: serde_json::Value = srv
+            .client
+            .get(format!(
+                "{}/_ember/sessions/{session}/last-turn",
+                srv.base_url
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(last["accounting_status"], status);
+        if status == "measured" {
+            assert_eq!(last["context_tokens"], 1500);
+            assert!(last["cost_usd"].as_f64().unwrap() > 0.0);
+        } else {
+            assert!(last["cost_usd"].is_null());
+        }
+    }
+}

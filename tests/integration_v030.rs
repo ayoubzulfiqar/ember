@@ -84,6 +84,7 @@ fn test_cost_cross_check_math_and_formatting() {
     let ember = ProviderTotals {
         provider: "anthropic".into(),
         turns: 10,
+        unaccounted_turns: 0,
         input_tokens: 124_891,
         cache_read_tokens: 1_243_812,
         cache_create_tokens: 48_200,
@@ -166,6 +167,7 @@ fn test_savings_snapshot_and_report_diff() {
                 cache_prediction: "cold".into(),
                 compacted: false,
                 derived_from_body: false,
+                accounting_status: ember::session::state::AccountingStatus::Measured,
             },
             TurnRecord {
                 session_id: format!("{ph}:default:s1"),
@@ -186,6 +188,7 @@ fn test_savings_snapshot_and_report_diff() {
                 cache_prediction: "warm".into(),
                 compacted: false,
                 derived_from_body: false,
+                accounting_status: ember::session::state::AccountingStatus::Measured,
             },
         ])
         .unwrap();
@@ -217,6 +220,7 @@ fn test_savings_snapshot_and_report_diff() {
                 cache_prediction: "cold".into(),
                 compacted: false,
                 derived_from_body: false,
+                accounting_status: ember::session::state::AccountingStatus::Measured,
             },
             TurnRecord {
                 session_id: format!("{ph}:default:s1"),
@@ -237,6 +241,7 @@ fn test_savings_snapshot_and_report_diff() {
                 cache_prediction: "warm".into(),
                 compacted: false,
                 derived_from_body: false,
+                accounting_status: ember::session::state::AccountingStatus::Measured,
             },
         ])
         .unwrap();

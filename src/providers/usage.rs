@@ -18,7 +18,19 @@ pub fn parse_anthropic(v: &serde_json::Value) -> Option<Usage> {
     // Handle both top-level `usage` and SSE `message_start` (`message.usage`).
     let u = v
         .get("usage")
-        .or_else(|| v.get("message").and_then(|m| m.get("usage")))?;
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| v.get("message")?.get("usage")?.as_object())?;
+    if ![
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .any(|key| u.get(*key).is_some_and(serde_json::Value::is_u64))
+    {
+        return None;
+    }
     Some(Usage {
         input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
         cache_read_tokens: u
@@ -67,6 +79,29 @@ pub fn parse_openai(v: &serde_json::Value) -> Option<Usage> {
             .get("completion_tokens")
             .and_then(|x| x.as_u64())
             .unwrap_or(0),
+    })
+}
+
+pub fn parse_openai_responses(v: &serde_json::Value) -> Option<Usage> {
+    let response =
+        if v.get("type").and_then(serde_json::Value::as_str) == Some("response.completed") {
+            v.get("response")?
+        } else {
+            v
+        };
+    let usage = response.get("usage")?;
+    let input = usage.get("input_tokens")?.as_u64()?;
+    let details = usage.get("input_tokens_details");
+    let cached = details
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .min(input);
+    Some(Usage {
+        input_tokens: input - cached,
+        cache_read_tokens: cached,
+        cache_create_tokens: 0,
+        output_tokens: usage.get("output_tokens")?.as_u64()?,
     })
 }
 

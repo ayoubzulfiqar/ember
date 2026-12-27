@@ -21,6 +21,7 @@ pub struct CachedSession {
     pub dirty: AtomicBool,
     pub last_turn_cost_usd: AtomicU64,
     pub last_turn_cold_miss_usd: AtomicU64,
+    pub last_accounting: RwLock<AccountingStatus>,
     pub last_compacted: AtomicBool,
     pub last_system_prompt: RwLock<Option<serde_json::Value>>,
     pub last_first_user_msg: RwLock<Option<serde_json::Value>>,
@@ -44,6 +45,7 @@ impl CachedSession {
             dirty: AtomicBool::new(false),
             last_turn_cost_usd: AtomicU64::new(0f64.to_bits()),
             last_turn_cold_miss_usd: AtomicU64::new(0f64.to_bits()),
+            last_accounting: RwLock::new(AccountingStatus::Legacy),
             last_compacted: AtomicBool::new(false),
             last_system_prompt: RwLock::new(None),
             last_first_user_msg: RwLock::new(None),
@@ -73,6 +75,7 @@ impl CachedSession {
             dirty: AtomicBool::new(false),
             last_turn_cost_usd: AtomicU64::new(0f64.to_bits()),
             last_turn_cold_miss_usd: AtomicU64::new(0f64.to_bits()),
+            last_accounting: RwLock::new(AccountingStatus::Legacy),
             last_compacted: AtomicBool::new(false),
             last_system_prompt: RwLock::new(None),
             last_first_user_msg: RwLock::new(None),
@@ -226,6 +229,36 @@ pub struct SessionSnapshot {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountingStatus {
+    #[default]
+    Legacy,
+    Measured,
+    MissingUsage,
+    MissingPricing,
+}
+
+impl AccountingStatus {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Measured => "measured",
+            Self::MissingUsage => "missing_usage",
+            Self::MissingPricing => "missing_pricing",
+        }
+    }
+
+    pub(super) fn from_str(value: &str) -> Self {
+        match value {
+            "measured" => Self::Measured,
+            "missing_usage" => Self::MissingUsage,
+            "missing_pricing" => Self::MissingPricing,
+            _ => Self::Legacy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnRecord {
     pub session_id: String,
@@ -247,6 +280,8 @@ pub struct TurnRecord {
     pub compacted: bool,
     #[serde(default)]
     pub derived_from_body: bool,
+    #[serde(default)]
+    pub accounting_status: AccountingStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

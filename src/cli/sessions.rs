@@ -97,6 +97,9 @@ pub fn cost(id: &str) -> Result<()> {
     };
     println!("Session: {}", c.session_id);
     println!("  Turns:           {}", c.turn_count);
+    if c.unaccounted_turns > 0 {
+        println!("  Unaccounted:     {} turn(s)", c.unaccounted_turns);
+    }
     println!("  Total cost:      ${:.4}", c.total_usd);
     println!(
         "  Cold-miss cost:  ${:.4} ({:.1}%)",

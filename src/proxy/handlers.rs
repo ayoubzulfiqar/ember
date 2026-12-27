@@ -17,7 +17,7 @@ use crate::router::{self, RouteDecision};
 use crate::session::cache::SessionCache;
 use crate::session::derive;
 use crate::session::key::{resolve_agent, resolve_project, SessionKey};
-use crate::session::state::{CompactionRecord, TurnRecord};
+use crate::session::state::{AccountingStatus, CompactionRecord, TurnRecord};
 use crate::session::store::SqliteStore;
 use crate::session::write_behind::{StoreWrite, WriteBehind};
 use crate::ttl::TtlRegistry;
@@ -280,14 +280,19 @@ pub async fn mgmt_session_last_turn(
 ) -> Result<impl IntoResponse, ProxyError> {
     check_admin_auth(&state, &headers, connect_info.as_ref())?;
     if let Some(s) = state.cache.get_by_storage_id(&id) {
-        return Ok(Json(json!({
-            "session_id": id,
-            "cost_usd": f64::from_bits(s.last_turn_cost_usd.load(Ordering::Relaxed)),
-            "cold_miss_usd": f64::from_bits(s.last_turn_cold_miss_usd.load(Ordering::Relaxed)),
-            "compacted": s.last_compacted.load(Ordering::Relaxed),
-            "turn_count": s.turn_count(),
-            "context_tokens": s.context_tokens(),
-        })));
+        let accounting = *s.last_accounting.read();
+        if accounting != AccountingStatus::Legacy {
+            let measured = accounting == AccountingStatus::Measured;
+            return Ok(Json(json!({
+                "session_id": id,
+                "cost_usd": measured.then(|| f64::from_bits(s.last_turn_cost_usd.load(Ordering::Relaxed))),
+                "cold_miss_usd": measured.then(|| f64::from_bits(s.last_turn_cold_miss_usd.load(Ordering::Relaxed))),
+                "accounting_status": accounting,
+                "compacted": s.last_compacted.load(Ordering::Relaxed),
+                "turn_count": s.turn_count(),
+                "context_tokens": (accounting != AccountingStatus::MissingUsage).then(|| s.context_tokens()),
+            })));
+        }
     }
     let store = state.store.clone();
     let turns = tokio::task::spawn_blocking(move || store.query_session_turns(&id, 1))
@@ -296,8 +301,9 @@ pub async fn mgmt_session_last_turn(
     match turns.first() {
         Some(t) => Ok(Json(json!({
             "session_id": t.session_id,
-            "cost_usd": t.cost_usd,
-            "cold_miss_usd": t.cold_miss_usd,
+            "cost_usd": matches!(t.accounting_status, AccountingStatus::Measured | AccountingStatus::Legacy).then_some(t.cost_usd),
+            "cold_miss_usd": matches!(t.accounting_status, AccountingStatus::Measured | AccountingStatus::Legacy).then_some(t.cold_miss_usd),
+            "accounting_status": t.accounting_status,
             "compacted": t.compacted,
             "model_used": t.model_used,
             "input_tokens": t.input_tokens,
@@ -517,7 +523,9 @@ pub(super) async fn openai_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai")?;
+    let mut provider = resolve_provider_adapter(&state.config.load(), &headers, "openai")?;
+    provider.adapter =
+        Arc::new(OpenAiProvider::new(provider.adapter.base_url().to_owned()).for_responses());
     handle_tracked_post(
         state,
         project_access,
@@ -924,7 +932,7 @@ async fn handle_tracked_post(
                     &model_used,
                     &provider_used_name,
                     pause_seconds,
-                    usage.unwrap_or_default(),
+                    usage,
                     decision_str,
                     prediction,
                     compacted,
@@ -946,8 +954,7 @@ async fn handle_tracked_post(
         maybe_capture_response(provider.name(), &session_id, "json", &resp_bytes);
         let parsed_usage = serde_json::from_slice::<Value>(&resp_bytes)
             .ok()
-            .and_then(|j| provider.parse_usage(&j))
-            .unwrap_or_default();
+            .and_then(|j| provider.parse_usage(&j));
 
         let finalize_nanos = now_unix_nanos();
         let turn_cost = finalize_turn(
@@ -988,10 +995,7 @@ async fn handle_tracked_post(
             decision.as_decision_str(),
             &model_used,
             compacted,
-            Some((
-                turn_cost.total_usd + compaction_cost_usd,
-                turn_cost.cold_miss_usd,
-            )),
+            turn_cost.map(|cost| (cost.total_usd + compaction_cost_usd, cost.cold_miss_usd)),
         );
         resp.body(Body::from(resp_bytes))
             .map_err(|e| ProxyError::Internal(e.into()))
@@ -1011,7 +1015,7 @@ fn finalize_turn(
     model_used: &str,
     provider_name: &str,
     pause_seconds: Option<f64>,
-    usage: Usage,
+    usage: Option<Usage>,
     route_decision: &str,
     cache_prediction: &str,
     compacted: bool,
@@ -1022,15 +1026,18 @@ fn finalize_turn(
     no_keepalive: bool,
     auth_header: Option<String>,
     api_key_header: Option<String>,
-) -> cost::TurnCost {
-    let pricing = cost::lookup_pricing(&cfg.pricing, model_used).unwrap_or(cost::ModelPricing {
-        input: 0.0,
-        cache_read: 0.0,
-        cache_create: 0.0,
-        output: 0.0,
-        provider_type: None,
-    });
-    let turn_cost = cost::compute(usage, &pricing);
+) -> Option<cost::TurnCost> {
+    let pricing = cost::lookup_pricing(&cfg.pricing, model_used);
+    let accounting_status = match (&usage, &pricing) {
+        (None, _) => AccountingStatus::MissingUsage,
+        (_, None) => AccountingStatus::MissingPricing,
+        _ => AccountingStatus::Measured,
+    };
+    let cost = usage
+        .zip(pricing.as_ref())
+        .map(|(usage, pricing)| cost::compute(usage, pricing));
+    let turn_cost = cost.unwrap_or_default();
+    let usage = usage.unwrap_or_default();
     let ctx_tokens = usage.total_context_tokens();
 
     session.record_turn(
@@ -1043,6 +1050,8 @@ fn finalize_turn(
         ttl_nanos,
         compacted,
     );
+
+    *session.last_accounting.write() = accounting_status;
 
     let ts_ms = (now_nanos / 1_000_000) as i64;
     state.write_behind.push_batch(vec![
@@ -1067,10 +1076,14 @@ fn finalize_turn(
             cache_prediction: cache_prediction.to_string(),
             compacted,
             derived_from_body,
+            accounting_status,
         }),
     ]);
 
-    if !no_keepalive && provider_name == "anthropic" {
+    if !no_keepalive
+        && provider_name == "anthropic"
+        && accounting_status != AccountingStatus::MissingUsage
+    {
         let sys = session.last_system_prompt.read().clone();
         let first_user = session.last_first_user_msg.read().clone();
         state.keepalive.schedule(
@@ -1087,7 +1100,7 @@ fn finalize_turn(
         );
     }
 
-    turn_cost
+    cost
 }
 
 #[allow(clippy::too_many_arguments)]

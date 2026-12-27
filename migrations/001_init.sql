@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS turns (
     route_decision TEXT,           -- 'stay' | 'switch' | 'pass_through'
     cache_prediction TEXT,         -- 'warm' | 'cold' | 'first_turn'
     compacted INTEGER DEFAULT 0,
+    accounting_status TEXT NOT NULL DEFAULT 'legacy',
     FOREIGN KEY (session_id) REFERENCES sessions(id)
 );
 

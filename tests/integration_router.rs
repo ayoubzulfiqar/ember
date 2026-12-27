@@ -102,6 +102,7 @@ fn test_router_cold_vs_warm_and_attribution_fixture() {
             cache_prediction: "warm".into(),
             compacted: false,
             derived_from_body: false,
+            accounting_status: ember::session::state::AccountingStatus::Measured,
         })
         .collect();
     store.insert_turns_batch(records).unwrap();

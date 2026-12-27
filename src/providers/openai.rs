@@ -13,6 +13,7 @@ use crate::providers::Provider;
 pub struct OpenAiProvider {
     base_url: String,
     no_cache_hint: Option<&'static str>,
+    responses: bool,
 }
 
 impl OpenAiProvider {
@@ -22,7 +23,13 @@ impl OpenAiProvider {
         Self {
             base_url: trimmed,
             no_cache_hint,
+            responses: false,
         }
+    }
+
+    pub(crate) fn for_responses(mut self) -> Self {
+        self.responses = true;
+        self
     }
 
     pub fn no_cache_hint(&self) -> Option<&'static str> {
@@ -62,6 +69,9 @@ impl Provider for OpenAiProvider {
     }
 
     fn parse_usage(&self, json: &serde_json::Value) -> Option<Usage> {
+        if self.responses {
+            return usage::parse_openai_responses(json);
+        }
         let has_details = json
             .get("usage")
             .and_then(|u| u.get("prompt_tokens_details"))

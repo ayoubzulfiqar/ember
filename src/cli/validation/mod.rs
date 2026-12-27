@@ -536,7 +536,9 @@ pub fn compare_totals(
         .max(delta_cache_read.abs())
         .max(delta_cache_create.abs())
         .max(delta_output.abs());
-    let status = if max_tok_delta <= 10 {
+    let status = if ember.unaccounted_turns > 0 {
+        "partial".to_string()
+    } else if max_tok_delta <= 10 {
         "pass".to_string()
     } else {
         "diff".to_string()
@@ -563,6 +565,12 @@ pub fn format_comparison(c: &CostComparison) -> String {
         c.provider,
         c.status.to_uppercase()
     ));
+    if c.ember.unaccounted_turns > 0 {
+        out.push_str(&format!(
+            "{} Ember turn(s) have incomplete accounting.\n\n",
+            c.ember.unaccounted_turns
+        ));
+    }
     out.push_str(&format!(
         "{:<18} {:>12} {:>12} {:>12}\n",
         "Metric", "Ember", "Console", "Delta"

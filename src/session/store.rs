@@ -1,5 +1,5 @@
 use crate::session::state::{
-    CompactionRecord, KeepaliveRecord, ProjectRecord, SessionSnapshot, TurnRecord,
+    AccountingStatus, CompactionRecord, KeepaliveRecord, ProjectRecord, SessionSnapshot, TurnRecord,
 };
 use crate::session::write_behind::StoreWrite;
 use anyhow::{Context, Result};
@@ -45,6 +45,7 @@ pub struct SessionAttributionRow {
 pub struct SessionCostBreakdown {
     pub session_id: String,
     pub turn_count: i64,
+    pub unaccounted_turns: i64,
     pub total_usd: f64,
     pub cold_miss_usd: f64,
     pub cold_miss_pct: f64,
@@ -132,23 +133,32 @@ impl SqliteStore {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .pool
             .get()
             .context("failed to acquire SQLite connection")?;
         conn.execute_batch(MIGRATION_001)
             .context("failed to run migration 001_init.sql")?;
-        // Idempotent v0.2.0 column addition for fragile session derivation tracking.
-        let has_col: bool = conn
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let columns = tx
             .prepare("PRAGMA table_info(turns)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|name| name == "derived_from_body");
-        if !has_col {
-            conn.execute_batch(
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (name, migration) in [
+            (
+                "derived_from_body",
                 "ALTER TABLE turns ADD COLUMN derived_from_body INTEGER DEFAULT 0;",
-            )?;
+            ),
+            (
+                "accounting_status",
+                "ALTER TABLE turns ADD COLUMN accounting_status TEXT NOT NULL DEFAULT 'legacy';",
+            ),
+        ] {
+            if !columns.iter().any(|column| column == name) {
+                tx.execute_batch(migration)?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -219,8 +229,8 @@ impl SqliteStore {
                             session_id, project_hash, agent, ts, model_requested, model_used,
                             provider, pause_seconds, input_tokens, cache_read_tokens,
                             cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
-                            route_decision, cache_prediction, compacted, derived_from_body
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                            route_decision, cache_prediction, compacted, derived_from_body, accounting_status
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                         params![
                             t.session_id,
                             t.project_hash,
@@ -240,6 +250,7 @@ impl SqliteStore {
                             t.cache_prediction,
                             if t.compacted { 1i64 } else { 0i64 },
                             if t.derived_from_body { 1i64 } else { 0i64 },
+                            t.accounting_status.as_str(),
                         ],
                     )?;
                 }
@@ -436,7 +447,7 @@ impl SqliteStore {
             "SELECT session_id, project_hash, agent, ts, model_requested, model_used,
                     provider, pause_seconds, input_tokens, cache_read_tokens,
                     cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
-                    route_decision, cache_prediction, compacted, COALESCE(derived_from_body, 0)
+                    route_decision, cache_prediction, compacted, COALESCE(derived_from_body, 0), accounting_status
              FROM turns
              WHERE session_id = ?1
              ORDER BY ts DESC
@@ -463,6 +474,7 @@ impl SqliteStore {
                     cache_prediction: r.get(15)?,
                     compacted: r.get::<_, i64>(16)? != 0,
                     derived_from_body: r.get::<_, i64>(17)? != 0,
+                    accounting_status: AccountingStatus::from_str(&r.get::<_, String>(18)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -526,10 +538,11 @@ impl SqliteStore {
             return Ok(None);
         }
 
-        let (turn_count, total_usd, cold_miss_usd, input_t, cr_t, cc_t, out_t): (
+        let (turn_count, total_usd, cold_miss_usd, input_t, cr_t, cc_t, out_t, unaccounted_turns): (
             i64,
             f64,
             f64,
+            i64,
             i64,
             i64,
             i64,
@@ -541,7 +554,8 @@ impl SqliteStore {
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
                     COALESCE(SUM(cache_create_tokens), 0),
-                    COALESCE(SUM(output_tokens), 0)
+                    COALESCE(SUM(output_tokens), 0),
+                    COUNT(CASE WHEN accounting_status != 'measured' THEN 1 END)
              FROM turns WHERE session_id = ?1",
             params![session_id],
             |r| {
@@ -553,6 +567,7 @@ impl SqliteStore {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )?;
@@ -579,6 +594,7 @@ impl SqliteStore {
         Ok(Some(SessionCostBreakdown {
             session_id: session_id.to_string(),
             turn_count,
+            unaccounted_turns,
             total_usd: grand_total,
             cold_miss_usd,
             cold_miss_pct,
@@ -860,7 +876,8 @@ impl SqliteStore {
                     COALESCE(SUM(cache_create_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(cost_usd), 0.0),
-                    COALESCE(SUM(cold_miss_usd), 0.0)
+                    COALESCE(SUM(cold_miss_usd), 0.0),
+                    COUNT(CASE WHEN accounting_status != 'measured' THEN 1 END)
              FROM turns
              WHERE ts >= ?1 AND (?2 IS NULL OR provider = ?2)
              GROUP BY provider
@@ -877,6 +894,7 @@ impl SqliteStore {
                     output_tokens: r.get(5)?,
                     total_usd: r.get(6)?,
                     cold_miss_usd: r.get(7)?,
+                    unaccounted_turns: r.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -952,6 +970,8 @@ impl SqliteStore {
 pub struct ProviderTotals {
     pub provider: String,
     pub turns: i64,
+    #[serde(default)]
+    pub unaccounted_turns: i64,
     pub input_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_create_tokens: i64,
