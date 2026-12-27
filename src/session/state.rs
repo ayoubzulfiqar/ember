@@ -3,7 +3,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct CachedSession {
     pub key: SessionKey,
@@ -108,17 +108,17 @@ impl CachedSession {
         self.last_turn_at.load(Ordering::Relaxed)
     }
 
-    /// Reconstruct an approximate monotonic `Instant` from persisted unix-millis/nanos timestamp.
-    /// Correct across daemon restarts within system clock accuracy.
+    pub fn pause_at(&self, now_nanos: u64) -> Duration {
+        Duration::from_nanos(now_nanos.saturating_sub(self.last_turn_at_nanos()))
+    }
+
+    /// Approximate a previously persisted turn as a monotonic instant.
+    /// Returns the current instant if the platform cannot represent the earlier instant.
+    /// Use [Self::pause_at] to measure gaps across restarts.
     pub fn last_turn_instant(&self) -> Instant {
-        let last_ms = self.last_turn_at.load(Ordering::Relaxed) / 1_000_000;
-        let now_dur = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let elapsed = now_dur.saturating_sub(std::time::Duration::from_millis(last_ms));
-        Instant::now()
-            .checked_sub(elapsed)
-            .unwrap_or_else(Instant::now)
+        let now = Instant::now();
+        now.checked_sub(self.pause_at(crate::util::now_unix_nanos()))
+            .unwrap_or(now)
     }
 
     pub fn set_last_turn_at_nanos(&self, nanos: u64) {

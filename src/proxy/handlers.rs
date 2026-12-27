@@ -747,8 +747,7 @@ async fn handle_tracked_post(
             .wrapping_add(1)
     };
     let pause_seconds = if existed && session.turn_count() > 0 {
-        let gap_nanos = now_nanos.saturating_sub(session.last_turn_at_nanos());
-        Some(gap_nanos as f64 / 1e9)
+        Some(session.pause_at(now_nanos).as_secs_f64())
     } else {
         None
     };

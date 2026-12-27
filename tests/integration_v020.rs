@@ -8,7 +8,7 @@ use ember::providers::usage::Usage;
 use ember::proxy::sse;
 use ember::session::key::project_hash;
 use ember::session::state::SessionSnapshot;
-use ember::util::now_unix_ms;
+use ember::util::{now_unix_ms, now_unix_nanos};
 use futures::stream;
 use serde_json::json;
 use std::path::Path;
@@ -143,7 +143,7 @@ async fn test_restart_preserves_pause_duration_approx_300s() {
     let srv = TestServer::start(cfg, cfg_path, db_path).await;
 
     let cached = srv.state.cache.get_by_storage_id(&sid).unwrap();
-    let approx_elapsed = cached.last_turn_instant().elapsed().as_secs_f64();
+    let approx_elapsed = cached.pause_at(now_unix_nanos()).as_secs_f64();
     assert!(
         (295.0..=305.0).contains(&approx_elapsed),
         "expected ~300s elapsed, got {approx_elapsed}"
