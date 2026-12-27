@@ -1,10 +1,11 @@
+mod evidence;
 pub mod scenarios;
 pub mod types;
 
 use crate::agents::manifest;
 use crate::config::Config;
 use crate::session::store::{ProviderTotals, SqliteStore};
-use crate::util::{ember_home, now_unix_ms};
+use crate::util::{ember_home, now_unix_ms, now_unix_nanos};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -149,16 +150,28 @@ pub fn load_custom_scenario(path: &Path) -> Result<ValidationScenario> {
 }
 
 pub fn make_run_id(scenario: &str) -> String {
-    let ms = now_unix_ms();
-    let suffix = format!("{:06x}", (ms & 0xFFFFFF) as u32);
-    format!("run_{scenario}_{suffix}")
+    let scenario: String = scenario
+        .chars()
+        .take(80)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("run_{scenario}_{:x}", now_unix_nanos())
 }
 
 pub fn save_run(run: &ValidationRun) -> Result<PathBuf> {
     let dir = validation_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.json", run.run_id));
-    std::fs::write(&path, serde_json::to_string_pretty(run)?)?;
+    let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer_pretty(&mut pending, run)?;
+    pending.as_file().sync_all()?;
+    pending.persist(&path)?;
     Ok(path)
 }
 
@@ -358,11 +371,6 @@ pub async fn run(scenario_id: &str, opts: RunOptions<'_>) -> Result<()> {
     }
 
     let scenario = resolve_scenario(scenario_id, &opts)?;
-    let cfg = Config::load(None)?;
-    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
-    let run_id = make_run_id(&scenario.id);
-    let started_ms = now_unix_ms();
-
     println!("╭─ ember validation: {} ─╮", scenario.id);
     println!("│ {}", scenario.description);
     println!("│ Estimated time: ~{} min", scenario.estimated_minutes);
@@ -395,13 +403,26 @@ pub async fn run(scenario_id: &str, opts: RunOptions<'_>) -> Result<()> {
         }
     }
 
+    let cfg = Config::load(None)?;
+    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
+    let scope = evidence::Scope::new(&scenario, &opts)?;
+    let started_ms = now_unix_ms();
+    let run_id = make_run_id(&scenario.id);
+    let minutes = opts.duration_mins.unwrap_or(scenario.estimated_minutes);
+    if minutes == 0 || minutes > 1440 {
+        bail!("validation duration must be between 1 and 1440 minutes");
+    }
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(minutes) * 60);
+    let mut cursor = evidence::cursor(&store)?;
     let mut record = ValidationRun {
         run_id: run_id.clone(),
         scenario_id: scenario.id.clone(),
-        provider: opts
-            .provider
-            .map(String::from)
-            .or_else(|| Some(scenario.provider.as_str().to_string())),
+        provider: Some(
+            opts.provider
+                .unwrap_or(scenario.provider.as_str())
+                .to_owned(),
+        ),
         started_at_ms: started_ms,
         completed_at_ms: None,
         status: "running".into(),
@@ -409,79 +430,163 @@ pub async fn run(scenario_id: &str, opts: RunOptions<'_>) -> Result<()> {
         observations: Vec::new(),
         details: json!({}),
     };
-    let _ = save_run(&record);
-    let before_summary = store.query_traffic_summary(started_ms.saturating_sub(3600 * 1000))?;
+    save_run(&record)?;
+    let mut batches = Vec::with_capacity(scenario.steps.len());
+    let mut captures = Vec::with_capacity(scenario.steps.len());
 
     for (idx, step) in scenario.steps.iter().enumerate() {
         println!(
-            "\n[Step {}/{} — {}]",
+            "
+[Step {}/{} — {}]",
             idx + 1,
             scenario.steps.len(),
             step.title
         );
         println!("  {}", step.instruction);
-        if let Some(exp) = &step.expected {
-            println!("  Expected: {exp}");
+        if let Some(expected) = &step.expected {
+            println!("  Expected: {expected}");
         }
-
-        if opts.auto {
-            let now_summary =
-                store.query_traffic_summary(started_ms.saturating_sub(3600 * 1000))?;
-            let new_turns = (now_summary.turns - before_summary.turns).max(0);
-            record.observations.push(StepObservation {
-                step_index: idx + 1,
-                title: step.title.clone(),
-                status: if new_turns > 0 { "passed" } else { "skipped" }.into(),
-                notes: format!("auto check: {new_turns} new turn(s) observed"),
-                timestamp_ms: now_unix_ms(),
-            });
-        } else {
-            print!("  Press Enter once completed (or type 'skip'): ");
-            io::stdout().flush()?;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            let skipped = line.trim().eq_ignore_ascii_case("skip");
-            record.observations.push(StepObservation {
-                step_index: idx + 1,
-                title: step.title.clone(),
-                status: if skipped { "skipped" } else { "passed" }.into(),
-                notes: if skipped {
-                    "skipped by user".into()
+        let (status, notes, turns) = match step.wait_for {
+            types::WaitCondition::WaitForTurn { count } if (1..=1024).contains(&count) => {
+                let turns =
+                    evidence::wait_for_turns(&store, &scope, cursor, started_ms, count, deadline)
+                        .await?;
+                let status = if turns.len() == count {
+                    "passed"
                 } else {
-                    "confirmed by user".into()
-                },
-                timestamp_ms: now_unix_ms(),
-            });
+                    "failed"
+                };
+                (
+                    status,
+                    format!("Recorded {} of {count} matching turns.", turns.len()),
+                    turns,
+                )
+            }
+            types::WaitCondition::WaitForTurn { .. } => {
+                ("failed", "Invalid requested turn count.".into(), Vec::new())
+            }
+            types::WaitCondition::WaitForMinutes { minutes } => {
+                let duration = std::time::Duration::from_secs(minutes.saturating_mul(60));
+                let ready = tokio::time::Instant::now()
+                    .checked_add(duration)
+                    .filter(|ready| ready <= &deadline);
+                if let Some(ready) = ready {
+                    let after_ms = now_unix_ms()
+                        .saturating_add(duration.as_millis().min(i64::MAX as u128) as i64)
+                        .saturating_sub(750);
+                    tokio::time::sleep_until(ready).await;
+                    if step.capture.is_some() {
+                        println!("  Waiting for the follow-up turn.");
+                        let turns =
+                            evidence::wait_for_turns(&store, &scope, cursor, after_ms, 1, deadline)
+                                .await?;
+                        let (status, notes) = if turns.is_empty() {
+                            ("failed", "No follow-up turn before the run deadline.")
+                        } else {
+                            ("passed", "Recorded the follow-up turn after the pause.")
+                        };
+                        (status, notes.into(), turns)
+                    } else {
+                        let during_pause =
+                            evidence::scan(&store, &scope, cursor, started_ms).await?;
+                        cursor = evidence::last_cursor(cursor, &during_pause);
+                        if during_pause.is_empty() {
+                            (
+                                "passed",
+                                format!("Observed a {minutes}-minute idle period."),
+                                Vec::new(),
+                            )
+                        } else {
+                            (
+                                "failed",
+                                "Matching turns arrived during the required idle period.".into(),
+                                Vec::new(),
+                            )
+                        }
+                    }
+                } else {
+                    (
+                        "failed",
+                        "The required pause would exceed the run deadline.".into(),
+                        Vec::new(),
+                    )
+                }
+            }
+            types::WaitCondition::WaitForUserConfirm if opts.auto => (
+                "skipped",
+                "This step needs interactive confirmation.".into(),
+                Vec::new(),
+            ),
+            types::WaitCondition::WaitForUserConfirm => {
+                print!("  Enter 'yes' once completed, or 'skip': ");
+                io::stdout().flush()?;
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    (
+                        "passed",
+                        "Confirmed by user.".into(),
+                        evidence::scan(&store, &scope, cursor, started_ms).await?,
+                    )
+                } else {
+                    ("skipped", "No confirmation received.".into(), Vec::new())
+                }
+            }
+        };
+        cursor = evidence::last_cursor(cursor, &turns);
+        captures.push(evidence::capture(&turns, step.capture.as_ref()));
+        batches.push(turns);
+        record.observations.push(StepObservation {
+            step_index: idx + 1,
+            title: step.title.clone(),
+            status: status.into(),
+            notes,
+            timestamp_ms: now_unix_ms(),
+        });
+        record.details = json!({"steps": captures});
+        save_run(&record)?;
+        if status == "failed" {
+            break;
         }
-        let _ = save_run(&record);
     }
 
-    let after_summary = store.query_traffic_summary(started_ms.saturating_sub(3600 * 1000))?;
-    let all_skipped = record.observations.iter().all(|o| o.status == "skipped");
-    let has_fragile =
-        after_summary.fragile_derivation_turns > before_summary.fragile_derivation_turns;
-
+    let criteria = evidence::evaluate(&scenario, &opts, &scope, &batches, &store, started_ms)?;
+    let steps_passed = record
+        .observations
+        .iter()
+        .filter(|step| step.status == "passed")
+        .count();
+    let criteria_passed = criteria
+        .iter()
+        .filter(|criterion| criterion.status == "passed")
+        .count();
     record.completed_at_ms = Some(now_unix_ms());
-    record.status = if all_skipped || (has_fragile && scenario.id.contains("session")) {
-        "pass_with_warning".into()
-    } else {
-        "pass".into()
-    };
-    record.summary = format!(
-        "Completed {}/{} steps (1h turns: {}, fragile: {}).",
-        record
-            .observations
+    record.status = if record
+        .observations
+        .iter()
+        .any(|step| step.status == "failed")
+        || criteria
             .iter()
-            .filter(|o| o.status == "passed")
-            .count(),
+            .any(|criterion| criterion.status == "failed")
+    {
+        "fail"
+    } else if steps_passed == scenario.steps.len()
+        && !criteria.is_empty()
+        && criteria_passed == criteria.len()
+    {
+        "pass"
+    } else {
+        "unverified"
+    }
+    .into();
+    record.summary = format!(
+        "Completed {}/{} steps and verified {}/{} criteria.",
+        steps_passed,
         scenario.steps.len(),
-        after_summary.turns,
-        after_summary.fragile_derivation_turns
+        criteria_passed,
+        criteria.len()
     );
-    record.details = json!({
-        "traffic_after": after_summary,
-        "success_criteria": scenario.success_criteria,
-    });
+    record.details = json!({"steps": captures, "criteria": criteria});
 
     let saved = save_run(&record)?;
     println!(
@@ -491,6 +596,9 @@ pub async fn run(scenario_id: &str, opts: RunOptions<'_>) -> Result<()> {
     );
     println!("Run ID: {run_id}");
     println!("Saved to: {}", saved.display());
+    if record.status != "pass" {
+        bail!("validation {} for {run_id}", record.status);
+    }
     Ok(())
 }
 
@@ -657,6 +765,9 @@ fn run_cost_cross_check(provider: &str, auto: bool, dry_run: bool) -> Result<()>
         println!(
             "Non-interactive mode: run `ember costs compare --provider {provider} --from-console-file <export.json>` to diff against a provider export."
         );
+        if auto && !dry_run {
+            bail!("billing cross-check requires a provider export");
+        }
         return Ok(());
     }
 
@@ -666,12 +777,13 @@ fn run_cost_cross_check(provider: &str, auto: bool, dry_run: bool) -> Result<()>
         let mut s = String::new();
         io::stdin().read_line(&mut s)?;
         let cleaned = s.trim().replace(',', "");
-        if cleaned.is_empty() {
-            return Ok(0);
-        }
-        cleaned
+        let count = cleaned
             .parse::<i64>()
-            .with_context(|| format!("invalid integer '{cleaned}'"))
+            .with_context(|| format!("invalid token count '{cleaned}'"))?;
+        if count < 0 {
+            bail!("token counts must be nonnegative");
+        }
+        Ok(count)
     };
 
     let console = ConsoleTotals {
@@ -686,6 +798,9 @@ fn run_cost_cross_check(provider: &str, auto: bool, dry_run: bool) -> Result<()>
     let saved = save_cross_check(provider, &cmp)?;
     println!("\n{}", format_comparison(&cmp));
     println!("Saved to: {}", saved.display());
+    if cmp.status != "pass" {
+        bail!("billing cross-check {}", cmp.status);
+    }
     Ok(())
 }
 

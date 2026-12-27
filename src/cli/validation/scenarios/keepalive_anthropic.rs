@@ -13,6 +13,8 @@ pub fn build() -> ValidationScenario {
         prerequisites: vec![
             "keepalive.enabled = true in config".into(),
             "Anthropic provider reachable".into(),
+            "The request has an explicit Anthropic cache breakpoint or top-level cache control"
+                .into(),
             "Session with >= keepalive.min_session_tokens (default 50K)".into(),
         ],
         steps: vec![
@@ -27,8 +29,7 @@ pub fn build() -> ValidationScenario {
             ValidationStep {
                 title: "Idle across keepalive windows".into(),
                 instruction:
-                    "Wait 4.5 minutes (3 pings at 90s intervals) without sending any request."
-                        .into(),
+                    "Wait 5 minutes (3 pings at 90s intervals) without sending any request.".into(),
                 wait_for: WaitCondition::WaitForMinutes { minutes: 5 },
                 expected: Some("keepalives table records pings with hit=1 and tiny cost.".into()),
                 capture: None,

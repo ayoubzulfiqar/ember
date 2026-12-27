@@ -29,8 +29,8 @@ pub fn build() -> ValidationScenario {
                 }),
             },
             ValidationStep {
-                title: "Turn 2 — short pause (45s, expect warm)".into(),
-                instruction: "Wait 45 seconds, then send a follow-up on the same session.".into(),
+                title: "Turn 2 — short pause (1m, expect warm)".into(),
+                instruction: "Wait 1 minute, then send a follow-up on the same session.".into(),
                 wait_for: WaitCondition::WaitForMinutes { minutes: 1 },
                 expected: Some("Prediction: warm; cache_read_tokens > 0.".into()),
                 capture: Some(CaptureSpec {

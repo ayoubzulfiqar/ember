@@ -21,7 +21,9 @@ ember validation list
 | `compaction-trigger` | any | Confirm compaction fires above `trigger_tokens` |
 | `keepalive` | `--provider P` | Verify keepalive keeps implicit cache warm |
 
-All scenarios accept `--auto`, `--dry-run`, `--duration <mins>`, and `--scenario-file <path>`. Runs are persisted crash-safely to `~/.ember/validation/<run-id>.json` and exportable via `ember validation export <run-id> --format md`.
+Scenario runs wait for matching turns and idle periods. Run from the tracked project directory and select a provider, agent, or model to isolate the traffic you want to measure. Cross-project isolation observes both projects. With `--auto`, Ember skips steps that require interactive confirmation. Missing evidence produces an unverified result, and a failed or unverified run exits nonzero.
+
+`--duration <mins>` limits the observation window. `--dry-run` prints the planned steps without opening the database. Use `--scenario-file <path>` to load a custom scenario. Runs are saved to `~/.ember/validation/<run-id>.json` and exportable with `ember validation export <run-id> --format md`.
 
 ## Fast 5–15 Minute Check (Hermes / Kilo Code / Any OpenAI-Compatible Provider)
 

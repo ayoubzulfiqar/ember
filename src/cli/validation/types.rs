@@ -80,7 +80,7 @@ pub struct ValidationRun {
     pub provider: Option<String>,
     pub started_at_ms: i64,
     pub completed_at_ms: Option<i64>,
-    pub status: String, // "running" | "pass" | "pass_with_warning" | "fail"
+    pub status: String, // "running" | "pass" | "unverified" | "fail"
     pub summary: String,
     pub observations: Vec<StepObservation>,
     #[serde(default)]
