@@ -66,3 +66,84 @@ fn test_codex_and_opencode_configure_and_restore() {
     assert!(!codex_rep.path.unwrap().exists());
     assert!(!oc_rep.path.unwrap().exists());
 }
+
+#[test]
+fn disable_preserves_unmanaged_and_later_user_settings() {
+    use ember::agents::configure::disable_agent;
+    use serde_json::{json, Value};
+
+    let project = tempfile::tempdir().unwrap();
+    let settings = project.path().join(".claude/settings.local.json");
+    std::fs::create_dir(settings.parent().unwrap()).unwrap();
+    let original =
+        json!({"env": {"ANTHROPIC_BASE_URL": "https://original.invalid", "KEEP": "original"}});
+    std::fs::write(&settings, original.to_string()).unwrap();
+
+    assert_eq!(
+        disable_agent("claude-code", project.path()).unwrap().action,
+        "none"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        original.to_string()
+    );
+
+    configure_agent(
+        "claude-code",
+        project.path(),
+        "http://127.0.0.1:8080",
+        false,
+    )
+    .unwrap();
+    let mut edited: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    edited["env"]["KEEP"] = json!("new");
+    edited["permissions"] = json!({"allow": ["Read"]});
+    std::fs::write(&settings, edited.to_string()).unwrap();
+    configure_agent(
+        "claude-code",
+        project.path(),
+        "http://127.0.0.1:9000",
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(
+        disable_agent("claude-code", project.path()).unwrap().action,
+        "restored"
+    );
+    let restored: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        restored,
+        json!({"env": {"ANTHROPIC_BASE_URL": "https://original.invalid", "KEEP": "new"}, "permissions": {"allow": ["Read"]}})
+    );
+    assert_eq!(
+        disable_agent("claude-code", project.path()).unwrap().action,
+        "none"
+    );
+}
+
+#[test]
+fn disable_preserves_edits_to_an_ember_created_toml_file() {
+    use ember::agents::configure::disable_agent;
+
+    let project = tempfile::tempdir().unwrap();
+    let report =
+        configure_agent("codex-cli", project.path(), "http://127.0.0.1:8080", false).unwrap();
+    let path = report.path.unwrap();
+    let mut current: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    current.insert("model".into(), toml::Value::String("chosen-model".into()));
+    current.insert(
+        "base_url".into(),
+        toml::Value::String("https://user.invalid".into()),
+    );
+    std::fs::write(&path, toml::to_string(&current).unwrap()).unwrap();
+
+    disable_agent("codex-cli", project.path()).unwrap();
+    let restored: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored["base_url"].as_str(), Some("https://user.invalid"));
+    assert_eq!(restored["model"].as_str(), Some("chosen-model"));
+    assert!(!restored.contains_key("headers"));
+}

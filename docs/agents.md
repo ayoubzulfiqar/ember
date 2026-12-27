@@ -41,7 +41,7 @@ format = "json"             # "json" | "toml"
 "api.headers.X-Ember-Session" = "${SESSION_ID}"
 ```
 
-`ember init` merges manifest entries safely without clobbering unrelated keys and creates `.ember-bak` backups.
+`ember init` merges manifest entries and creates `.ember-bak` backups for existing files. Ember records its changes in an adjacent `.ember-managed` file so that disable and uninstall can revert those settings while preserving later user edits. Review older backups without a matching ownership record manually.
 
 ## Tier 3: Universal Wrapper (`ember wrap`)
 

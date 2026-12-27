@@ -1,4 +1,5 @@
-use crate::agents::configure::{backup_path_for, ConfigReport};
+use super::configure::{write_with_backup, ConfigReport};
+use super::rollback::Format;
 use crate::util::{canonicalize_project_path, ember_home, expand_tilde};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,16 @@ pub struct ManifestConfig {
     /// Dotted key paths -> value strings (supports `${PROXY_URL}`, `${PROJECT_PATH}`, `${SESSION_ID}`).
     #[serde(default)]
     pub entries: BTreeMap<String, String>,
+}
+
+impl ManifestConfig {
+    pub(super) fn target(&self, project: &Path) -> PathBuf {
+        if self.scope == "global" || self.path.starts_with("~/") {
+            expand_tilde(&self.path)
+        } else {
+            project.join(&self.path)
+        }
+    }
 }
 
 pub fn user_manifests_dir() -> PathBuf {
@@ -136,11 +147,7 @@ pub fn apply_manifest(
     };
 
     let abs_project = canonicalize_project_path(project_dir);
-    let target = if cfg.scope == "global" || cfg.path.starts_with("~/") {
-        expand_tilde(&cfg.path)
-    } else {
-        abs_project.join(&cfg.path)
-    };
+    let target = cfg.target(&abs_project);
 
     let render_val = |v: &str| -> String {
         v.replace("${PROXY_URL}", proxy_url)
@@ -148,7 +155,7 @@ pub fn apply_manifest(
             .replace("${SESSION_ID}", session_id)
     };
 
-    let rendered = match cfg.format.to_ascii_lowercase().as_str() {
+    let (rendered, format) = match cfg.format.to_ascii_lowercase().as_str() {
         "json" => {
             let mut root: JsonValue = if target.exists() {
                 let raw = std::fs::read_to_string(&target)?;
@@ -164,7 +171,7 @@ pub fn apply_manifest(
             for (dotted, raw_val) in &cfg.entries {
                 set_json_dotted(&mut root, dotted, JsonValue::String(render_val(raw_val)));
             }
-            serde_json::to_string_pretty(&root)?
+            (serde_json::to_string_pretty(&root)?, Format::Json)
         }
         "toml" => {
             let mut tbl: toml::map::Map<String, toml::Value> = if target.exists() {
@@ -183,47 +190,15 @@ pub fn apply_manifest(
             for (dotted, raw_val) in &cfg.entries {
                 set_toml_dotted(&mut tbl, dotted, toml::Value::String(render_val(raw_val)));
             }
-            format!("# managed by ember\n{}", toml::to_string_pretty(&tbl)?)
+            (
+                format!("# managed by ember\n{}", toml::to_string_pretty(&tbl)?),
+                Format::Toml,
+            )
         }
         other => bail!("unsupported manifest config format '{other}' (expected json or toml)"),
     };
 
-    let existed = target.exists();
-    let bak = if existed {
-        Some(backup_path_for(&target))
-    } else {
-        None
-    };
-
-    if dry_run {
-        return Ok(ConfigReport {
-            agent: manifest.agent.name.clone(),
-            path: Some(target),
-            action: "dry-run".into(),
-            backup: bak,
-            reason: "dry run; no files modified".into(),
-            preview: Some(rendered),
-        });
-    }
-
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if let Some(bak_path) = &bak {
-        if !bak_path.exists() {
-            std::fs::copy(&target, bak_path)?;
-        }
-    }
-    std::fs::write(&target, rendered)?;
-
-    Ok(ConfigReport {
-        agent: manifest.agent.name.clone(),
-        path: Some(target),
-        action: if existed { "updated" } else { "created" }.into(),
-        backup: bak,
-        reason: "configured via manifest".into(),
-        preview: None,
-    })
+    write_with_backup(&manifest.agent.name, &target, &rendered, dry_run, format)
 }
 
 fn set_json_dotted(root: &mut JsonValue, path: &str, value: JsonValue) {

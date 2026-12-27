@@ -51,7 +51,7 @@ pub fn enable(name: &str, project: &Path) -> Result<()> {
 pub fn disable(name: &str, project: &Path) -> Result<()> {
     let r = configure::disable_agent(name, project)?;
     match r.path {
-        Some(p) => println!("✓ {} {}: {}", r.action, r.agent, p.display()),
+        Some(p) => println!("{} {} at {} ({})", r.action, r.agent, p.display(), r.reason),
         None => println!("{}", r.reason),
     }
     Ok(())

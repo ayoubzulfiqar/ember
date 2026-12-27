@@ -1,5 +1,5 @@
 use crate::agents::configure;
-use crate::util::{canonicalize_project_path, expand_tilde, pid_file_path};
+use crate::util::{canonicalize_project_path, pid_file_path};
 use anyhow::Result;
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,24 +9,8 @@ pub fn run(project: &Path, yes: bool, verify: bool) -> Result<()> {
 
     if verify {
         println!("Would:");
-        for agent in ["claude-code", "codex-cli", "opencode", "gemini-cli"] {
-            let target = match agent {
-                "claude-code" => abs_project.join(".claude").join("settings.local.json"),
-                "codex-cli" => abs_project.join(".codex").join("config.toml"),
-                "opencode" => abs_project.join(".opencode").join("config.json"),
-                "gemini-cli" => expand_tilde("~/.gemini/config.toml"),
-                _ => continue,
-            };
-            let bak = configure::backup_path_for(&target);
-            if bak.exists() {
-                println!("  Restore {} from {}", target.display(), bak.display());
-            } else if target.exists() {
-                if let Ok(content) = std::fs::read_to_string(&target) {
-                    if content.contains("managed by ember") || content.contains("X-Ember-Agent") {
-                        println!("  Remove {}", target.display());
-                    }
-                }
-            }
+        for (_, target) in configure::pending_rollbacks(&abs_project) {
+            println!("  Check for tracked Ember settings in {}", target.display());
         }
         let ember_dir = abs_project.join(".ember");
         if ember_dir.exists() {
@@ -68,7 +52,13 @@ pub fn run(project: &Path, yes: bool, verify: bool) -> Result<()> {
     let reports = configure::restore_all_backups(&abs_project)?;
     for r in reports {
         if let Some(p) = r.path {
-            println!("  {} {}: {}", r.action, r.agent, p.display());
+            println!(
+                "  {} {} at {} ({})",
+                r.action,
+                r.agent,
+                p.display(),
+                r.reason
+            );
         }
     }
 
