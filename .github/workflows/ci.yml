@@ -34,4 +34,5 @@ jobs:
           docker run -d --name ember-ci -e EMBER_PROXY_TOKEN=ci-smoke-test -p 127.0.0.1::8080 ember-ci
           trap 'docker logs ember-ci; docker rm -f ember-ci' EXIT
           address=$(docker port ember-ci 8080/tcp)
-          curl --fail --silent --show-error --retry 10 --retry-connrefused "http://${address}/healthz"
+          curl --fail --silent --show-error --noproxy '*' --max-time 4 \
+            --retry 10 --retry-all-errors --retry-max-time 45 "http://${address}/healthz"
