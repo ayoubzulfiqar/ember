@@ -71,47 +71,21 @@ pub fn check_agent_config(agent_name: &str, path: &Path) -> CheckResult {
                 }
             }
         }
-        "codex-cli" => {
-            let has_base = content.contains("base_url");
-            let has_hdrs = content.contains("[headers]") && content.contains("X-Ember-Project");
-            if has_base && has_hdrs {
-                CheckResult {
-                    section: "agents".into(),
-                    status: CheckStatus::Ok,
-                    message: format!("codex-cli configured ({})", path.display()),
-                    hint: None,
-                }
+        "codex-cli" | "gemini-cli" => {
+            let binary = if agent_name == "codex-cli" {
+                "codex"
             } else {
-                CheckResult {
-                    section: "agents".into(),
-                    status: CheckStatus::Warn,
-                    message: format!(
-                        "codex-cli configured but no header block in {}",
-                        path.display()
-                    ),
-                    hint: Some("run: ember agents enable codex-cli".into()),
-                }
-            }
-        }
-        "gemini-cli" => {
-            if content.contains("base_url") {
-                CheckResult {
-                    section: "agents".into(),
-                    status: CheckStatus::Ok,
-                    message: format!("gemini-cli configured ({})", path.display()),
-                    hint: None,
-                }
-            } else {
-                CheckResult {
-                    section: "agents".into(),
-                    status: CheckStatus::Warn,
-                    message: format!("gemini-cli missing base_url in {}", path.display()),
-                    hint: Some("run: ember agents enable gemini-cli".into()),
-                }
+                "gemini"
+            };
+            CheckResult {
+                section: "agents".into(),
+                status: CheckStatus::Warn,
+                message: format!("{agent_name} needs per-launch proxy configuration"),
+                hint: Some(format!("run: ember wrap {binary}")),
             }
         }
         "opencode" => {
-            if content.contains("base_url") && content.contains("X-Ember-Agent") {
+            if content.contains("baseURL") && content.contains("X-Ember-Agent") {
                 CheckResult {
                     section: "agents".into(),
                     status: CheckStatus::Ok,

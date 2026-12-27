@@ -374,7 +374,7 @@ async fn main() -> Result<()> {
             fix,
             costs,
         } => cli::doctor::run(&project, config.as_deref(), json, fix, costs).await,
-        Commands::Wrap { command } => cli::wrap::run(&command),
+        Commands::Wrap { command } => cli::wrap::run(&command).await,
         Commands::Agent { action } => match action {
             AgentSingularAction::Register {
                 name,

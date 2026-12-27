@@ -442,3 +442,49 @@ fn test_wrap_sets_env_vars_and_propagates_exit_code() {
     assert!(stdout.contains("EMBER_SESSION="));
     assert_eq!(out.status.code(), Some(42));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wrap_relays_identity_headers_to_the_daemon() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let daemon = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(2)
+        .mount(&daemon)
+        .await;
+    let project = tempfile::tempdir().unwrap();
+    let script = project.path().join("request.sh");
+    std::fs::write(&script, "#!/bin/sh\nset -e\nfor attempt in 1 2; do curl -fsS -H 'content-type: application/json' -d '{}' \"$ANTHROPIC_BASE_URL/v1/messages\"; done\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ember"))
+        .arg("wrap")
+        .arg(&script)
+        .env("EMBER_WRAP_BIND", daemon.address().to_string())
+        .env_remove("EMBER_PROXY_TOKEN")
+        .current_dir(project.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = daemon.received_requests().await.unwrap();
+    assert_eq!(requests[0].headers["x-ember-agent"], "request.sh");
+    assert_eq!(
+        requests[0].headers["x-ember-project"],
+        project.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        requests[0].headers["x-ember-session"],
+        requests[1].headers["x-ember-session"]
+    );
+}

@@ -35,7 +35,7 @@ ember validation run cache-ttl --provider gemini --model gemini/helium
 ember validation run routing-savings --provider gemini --warm-model gemini/helium --cold-tier-model gemini/hydrogen
 ```
 
-Or wrap **any** agent without changing its config:
+Or wrap an agent that accepts a provider base URL through its environment:
 
 ```bash
 ember wrap <agent> [args...]
@@ -51,7 +51,7 @@ Any Agent  ──►  ember (127.0.0.1:8080)  ──►  Any Provider (Anthropic
                    └── Write-behind SQLite queue (500 ms batch)
 ```
 
-- **Universal onboarding:** built-in manifests for 11 agents, user manifests in `~/.ember/agents.d/`, `ember agent register`, and `ember wrap`.
+- **Agent onboarding:** built-in manifests for 11 agents, user manifests in `~/.ember/agents.d/`, `ember agent register`, and `ember wrap`.
 - **Universal provider registry:** add any `openai-compatible`, `anthropic-compatible`, or `gemini-compatible` endpoint in TOML and select via `X-Ember-Provider`.
 - **Local-only:** forwards `Authorization` verbatim; never persists prompt content or credentials.
 - **Zero-risk opt-in:** compaction and keepalive default to `false`; `ember uninstall --verify` restores backups cleanly.

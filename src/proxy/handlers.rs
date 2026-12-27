@@ -26,7 +26,7 @@ use crate::util::{
 };
 use crate::{capture, compaction};
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -550,10 +550,17 @@ pub(super) async fn openai_responses(
     .await
 }
 
+#[derive(Deserialize)]
+pub(super) struct GeminiQuery {
+    key: Option<String>,
+}
+
 pub(super) async fn gemini_generate(
     State(state): State<AppState>,
     Extension(project_access): Extension<ProjectAccess>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    Query(query): Query<GeminiQuery>,
     Path(model_action): Path<String>,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
@@ -567,10 +574,19 @@ pub(super) async fn gemini_generate(
             "unsupported Gemini model action '{model_action}'"
         )));
     };
-    let path = if is_stream {
-        format!("/v1beta/models/{model_action}?alt=sse")
+    if let Some(key) = query
+        .key
+        .filter(|_| !headers.contains_key("x-goog-api-key"))
+    {
+        let mut key = HeaderValue::from_str(&key)
+            .map_err(|_| ProxyError::BadRequest("invalid Gemini API key header".into()))?;
+        key.set_sensitive(true);
+        headers.insert("x-goog-api-key", key);
+    }
+    let version = if uri.path().starts_with("/v1beta/") {
+        "v1beta"
     } else {
-        format!("/v1beta/models/{model_action}")
+        "v1"
     };
     handle_tracked_post(
         state,
@@ -578,7 +594,7 @@ pub(super) async fn gemini_generate(
         headers,
         body,
         provider,
-        &path,
+        version,
         Some((model, is_stream)),
     )
     .await
@@ -760,7 +776,7 @@ async fn handle_tracked_post(
     let mut modified_json: Option<Value> = None;
 
     // 7. Rewrite model field if routing switched models
-    if model_used != requested_model {
+    if model_used != requested_model && gemini_override.is_none() {
         let mut json_body = parsed_body.clone();
         if let Some(obj) = json_body.as_object_mut() {
             let wire_model = if req_had_prefix {
@@ -836,14 +852,20 @@ async fn handle_tracked_post(
     let url = if gemini_override.is_some() {
         let bare = strip_provider_prefix(&model_used);
         let action = if is_streaming {
-            "streamGenerateContent?alt=sse"
+            "streamGenerateContent"
         } else {
             "generateContent"
         };
-        format!(
-            "{}/v1beta/models/{bare}:{action}",
-            provider.base_url().trim_end_matches('/')
-        )
+        let mut url = reqwest::Url::parse(provider.base_url())
+            .map_err(|error| ProxyError::Internal(error.into()))?;
+        url.path_segments_mut()
+            .map_err(|_| ProxyError::BadRequest("invalid Gemini upstream URL".into()))?
+            .pop_if_empty()
+            .extend([endpoint_path, "models", &format!("{bare}:{action}")]);
+        if is_streaming {
+            url.query_pairs_mut().append_pair("alt", "sse");
+        }
+        url.into()
     } else {
         provider.endpoint_for(endpoint_path)
     };

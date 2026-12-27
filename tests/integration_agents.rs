@@ -34,7 +34,7 @@ fn test_claude_code_dry_run_configure_and_restore() {
     assert!(updated["env"]["ANTHROPIC_CUSTOM_HEADERS"]
         .as_str()
         .unwrap()
-        .contains("X-Ember-Session:"));
+        .contains("X-Ember-Agent: claude-code"));
 
     // Restore brings back exact original content and removes backup
     let restored = restore_all_backups(proj.path()).unwrap();
@@ -51,10 +51,8 @@ fn test_codex_and_opencode_configure_and_restore() {
 
     let codex_rep =
         configure_agent("codex-cli", proj.path(), "http://127.0.0.1:8080", false).unwrap();
-    assert_eq!(codex_rep.action, "created");
-    let codex_content = std::fs::read_to_string(codex_rep.path.as_ref().unwrap()).unwrap();
-    assert!(codex_content.contains("managed by ember"));
-    assert!(codex_content.contains("X-Ember-Agent"));
+    assert_eq!(codex_rep.action, "wrap");
+    assert!(!proj.path().join(".codex/config.toml").exists());
 
     let oc_rep = configure_agent("opencode", proj.path(), "http://127.0.0.1:8080", false).unwrap();
     assert_eq!(oc_rep.action, "created");
@@ -62,8 +60,7 @@ fn test_codex_and_opencode_configure_and_restore() {
     assert!(oc_content.contains("opencode"));
 
     let restored = restore_all_backups(proj.path()).unwrap();
-    assert!(restored.len() >= 2);
-    assert!(!codex_rep.path.unwrap().exists());
+    assert_eq!(restored.len(), 1);
     assert!(!oc_rep.path.unwrap().exists());
 }
 
@@ -129,8 +126,29 @@ fn disable_preserves_edits_to_an_ember_created_toml_file() {
     use ember::agents::configure::disable_agent;
 
     let project = tempfile::tempdir().unwrap();
-    let report =
-        configure_agent("codex-cli", project.path(), "http://127.0.0.1:8080", false).unwrap();
+    let manifest = toml::from_str(
+        r#"
+[agent]
+name = "codex-cli"
+binary = "codex"
+[config]
+scope = "project"
+path = ".codex/config.toml"
+format = "toml"
+[config.entries]
+base_url = "${PROXY_URL}"
+"headers.X-Ember-Agent" = "codex-cli"
+"#,
+    )
+    .unwrap();
+    let report = ember::agents::manifest::apply_manifest(
+        &manifest,
+        project.path(),
+        "http://127.0.0.1:8080",
+        "local",
+        false,
+    )
+    .unwrap();
     let path = report.path.unwrap();
     let mut current: toml::Table =
         toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

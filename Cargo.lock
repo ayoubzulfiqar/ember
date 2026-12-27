@@ -457,6 +457,7 @@ dependencies = [
  "dashmap",
  "dirs",
  "futures",
+ "getrandom 0.4.4",
  "globset",
  "hex",
  "hyper",

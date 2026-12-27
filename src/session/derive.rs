@@ -11,7 +11,7 @@ pub struct DerivedSession {
 /// 1. `X-Ember-Session` header (or combined `X-Ember-Config` session)
 /// 2. `EMBER_SESSION` env var
 /// 3. `X-Ember-Conversation-ID` header
-/// 4. `body.user` + hash of last user message
+/// 4. `body.user` + hash of first user message
 /// 5. `body.user` alone
 /// 6. First user message prefix (last resort)
 pub fn resolve_conversation(
@@ -46,20 +46,31 @@ pub fn resolve_conversation(
         };
     }
 
+    if let Some(conversation) = body
+        .get("conversation")
+        .and_then(|value| value.as_str().or_else(|| value.get("id")?.as_str()))
+        .filter(|value| !value.trim().is_empty())
+    {
+        return DerivedSession {
+            id: hash_conversation(project_hash, agent, conversation),
+            source: "body:conversation",
+            fragile: false,
+        };
+    }
+
     let body_user = body
         .get("user")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let last_user_msg = extract_last_user_text(body);
     let first_user_msg = extract_first_user_text(body);
 
     let derived = if let Some(user) = body_user {
-        if let Some(last) = last_user_msg {
-            let prefix: String = last.chars().take(200).collect();
+        if let Some(first) = first_user_msg {
+            let prefix: String = first.chars().take(200).collect();
             let seed = format!("{user}:{prefix}");
             DerivedSession {
                 id: hash_conversation(project_hash, agent, &seed),
-                source: "body:user+last_user",
+                source: "body:user+first_user",
                 fragile: true,
             }
         } else {
@@ -105,7 +116,11 @@ pub fn resolve_conversation_id(
 }
 
 fn extract_first_user_text(body: &serde_json::Value) -> Option<String> {
-    if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
+    if let Some(msgs) = body
+        .get("messages")
+        .or_else(|| body.get("input"))
+        .and_then(|v| v.as_array())
+    {
         for msg in msgs {
             if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
                 if let Some(text) = extract_text_content(msg.get("content")) {
@@ -123,29 +138,9 @@ fn extract_first_user_text(body: &serde_json::Value) -> Option<String> {
             }
         }
     }
-    None
-}
-
-fn extract_last_user_text(body: &serde_json::Value) -> Option<String> {
-    if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
-        for msg in msgs.iter().rev() {
-            if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
-                if let Some(text) = extract_text_content(msg.get("content")) {
-                    return Some(text);
-                }
-            }
-        }
-    }
-    if let Some(contents) = body.get("contents").and_then(|v| v.as_array()) {
-        for item in contents.iter().rev() {
-            if item.get("role").and_then(|v| v.as_str()) == Some("user") {
-                if let Some(text) = extract_gemini_parts(item.get("parts")) {
-                    return Some(text);
-                }
-            }
-        }
-    }
-    None
+    body.get("input")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
 }
 
 fn extract_gemini_parts(parts: Option<&serde_json::Value>) -> Option<String> {
@@ -276,7 +271,11 @@ mod tests {
 
         // (d) body.user present on some turns only: deterministic when present
         let u1 = json!({"user": "u1", "messages": [{"role": "user", "content": "step 1"}]});
-        let u1_same = json!({"user": "u1", "messages": [{"role": "user", "content": "step 1"}]});
+        let u1_same = json!({"user": "u1", "messages": [
+            {"role": "user", "content": "step 1"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "step 2"},
+        ]});
         assert_eq!(
             resolve_conversation(None, None, "p1", "codex-cli", &u1).id,
             resolve_conversation(None, None, "p1", "codex-cli", &u1_same).id

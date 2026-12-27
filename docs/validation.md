@@ -37,7 +37,7 @@ Run ember and wrap or invoke your agent:
 
 ```bash
 EMBER_CAPTURE_DIR=/tmp/ember-captures RUST_LOG=debug ember serve
-ember wrap hermes chat --base-url http://127.0.0.1:8080/v1 -m "upstage/solar-mini-4-5:free" -q "Reply with exactly: ok" --oneshot
+ember wrap hermes chat -m "upstage/solar-mini-4-5:free" -q "Reply with exactly: ok" --oneshot
 ```
 
 Then verify:
@@ -50,4 +50,4 @@ Ember saves only recognized usage counters and completion events in capture file
 
 ## Fragile Session Derivation
 
-If `ember doctor` warns about `session_derived_from=body`, the client did not send `X-Ember-Session`, `X-Ember-Conversation-ID`, or `x-session-id` (observed on Hermes v1.1.1 even with `--pass-session-id`). Use `ember wrap <agent>` or set `EMBER_SESSION` explicitly for guaranteed session stability.
+If `ember doctor` warns about `session_derived_from=body`, the client did not send `X-Ember-Session`, `X-Ember-Conversation-ID`, or `x-session-id` (observed on Hermes v1.1.1 even with `--pass-session-id`). Use `ember wrap <agent>` with a client that respects the wrapper’s provider URL, or configure an explicit session header in the client.

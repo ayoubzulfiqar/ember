@@ -172,39 +172,19 @@ async fn test_restart_preserves_pause_duration_approx_300s() {
 }
 
 #[test]
-fn test_codex_merge_preserves_user_settings_and_unrecognized_fallback() {
-    let proj = tempfile::tempdir().unwrap();
-    let codex_dir = proj.path().join(".codex");
-    std::fs::create_dir_all(&codex_dir).unwrap();
-    let codex_cfg = codex_dir.join("config.toml");
-    std::fs::write(
-        &codex_cfg,
-        "model = \"o3\"\ntimeout = 60\n\n[headers]\nX-Custom = \"keep-me\"\n",
-    )
-    .unwrap();
-
-    let rep = configure_agent("codex-cli", proj.path(), "http://127.0.0.1:8080", false).unwrap();
-    assert_eq!(rep.action, "updated");
-    let content = std::fs::read_to_string(&codex_cfg).unwrap();
-    assert!(content.contains("model = \"o3\""));
-    assert!(content.contains("timeout = 60"));
-    assert!(content.contains("X-Custom = \"keep-me\""));
-    assert!(content.contains("X-Ember-Agent = \"codex-cli\""));
-
-    // Unrecognized schema falls back to sibling .ember.toml without overwriting user file.
-    let bad_proj = tempfile::tempdir().unwrap();
-    let bad_dir = bad_proj.path().join(".codex");
-    std::fs::create_dir_all(&bad_dir).unwrap();
-    let bad_cfg = bad_dir.join("config.toml");
-    std::fs::write(&bad_cfg, "headers = \"not-a-table\"\n").unwrap();
-
-    let fb = configure_agent("codex-cli", bad_proj.path(), "http://127.0.0.1:8080", false).unwrap();
-    assert!(fb.path.unwrap().ends_with(".ember.toml"));
-    assert!(fb.reason.contains("include = [\".ember.toml\"]"));
-    assert_eq!(
-        std::fs::read_to_string(&bad_cfg).unwrap(),
-        "headers = \"not-a-table\"\n"
-    );
+fn codex_onboarding_preserves_project_config_and_uses_wrapper() {
+    let project = tempfile::tempdir().unwrap();
+    let directory = project.path().join(".codex");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("config.toml");
+    let user_config = "model = \"o3\"\n";
+    std::fs::write(&path, user_config).unwrap();
+    let report =
+        configure_agent("codex-cli", project.path(), "http://127.0.0.1:8080", false).unwrap();
+    assert_eq!(report.action, "wrap");
+    assert!(report.reason.contains("ember wrap codex"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), user_config);
+    assert!(!directory.join(".ember.toml").exists());
 }
 
 #[tokio::test]

@@ -2,11 +2,4 @@
 name = "gemini-cli"
 binary = "gemini"
 detect_paths = ["~/.gemini/"]
-
-[config]
-scope = "global"
-path = "~/.gemini/config.toml"
-format = "toml"
-
-[config.entries]
-"base_url" = "${PROXY_URL}"
+mode = "wrap"

@@ -1,12 +1,12 @@
 # Universal Agent Onboarding
 
-Ember supports **any** LLM coding agent via three tiers — no code changes required.
+Ember supports agents that can route provider requests to a configurable API endpoint.
 
 ## Tier 1: Auto-config via Built-in Manifests (`ember init`)
 
 Built-in TOML manifests live in `src/agents/manifests/` and are embedded in the binary for:
-- `claude-code`, `codex-cli`, `gemini-cli`, `opencode` (auto-configured with backups)
-- `aider`, `hermes` (`ember wrap` recommended)
+- `claude-code`, `opencode` (project config with backups)
+- `codex-cli`, `gemini-cli`, `aider`, `hermes` (`ember wrap` recommended)
 - `continue`, `cline`, `cursor`, `windsurf`, `kilo` (manual setup instructions)
 
 Run `ember agents discover` to scan your machine for installed binaries and agent-like config directories.
@@ -49,8 +49,14 @@ For any agent, script, or CLI that respects standard LLM env vars:
 
 ```bash
 ember wrap claude [args...]
+ember wrap codex [args...]
+ember wrap gemini [args...]
 ember wrap aider [args...]
 ember wrap ./my-custom-script.sh [args...]
 ```
 
-Sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `GEMINI_API_BASE`, `EMBER_PROJECT`, `EMBER_AGENT`, and a per-run `EMBER_SESSION`, then replaces the process with `exec`.
+The wrapper starts a temporary loopback relay and injects project, agent, and session headers on requests that pass through it. The child receives provider base URLs through `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `GOOGLE_GEMINI_BASE_URL`, and `GEMINI_API_BASE`. Each invocation gets a session fallback, and a client-supplied session ID takes precedence. The wrapper returns the child's exit code.
+
+Codex gets a per-command base URL override for its built-in OpenAI provider. Use API-key authentication for direct OpenAI requests. Choose Gemini API-key authentication when wrapping Gemini CLI. Agents with their own custom provider URL must direct it to the temporary URL in the relevant environment variable.
+
+Set `EMBER_WRAP_BIND` if the daemon is running at a different address from `server.bind`. For token-authenticated daemons, register the project in `[server.projects]` to use project-scoped config.

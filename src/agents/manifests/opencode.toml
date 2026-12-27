@@ -1,14 +1,14 @@
 [agent]
 name = "opencode"
 binary = "opencode"
-detect_paths = ["~/.opencode/"]
+detect_paths = ["~/.config/opencode/"]
 
 [config]
 scope = "project"
-path = ".opencode/config.json"
+path = "opencode.json"
 format = "json"
 
 [config.entries]
-"base_url" = "${PROXY_URL}"
-"headers.X-Ember-Project" = "${PROJECT_PATH}"
-"headers.X-Ember-Agent" = "opencode"
+"providers.openai.settings.baseURL" = "${PROXY_URL}/v1"
+"providers.openai.headers.X-Ember-Project" = "${PROJECT_PATH}"
+"providers.openai.headers.X-Ember-Agent" = "opencode"

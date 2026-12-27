@@ -5,24 +5,22 @@ For agents that are not auto-configured by `ember init`:
 ## Hermes (OpenAI-compatible)
 
 ```bash
-export EMBER_PROJECT="$(pwd)"
-export EMBER_AGENT="hermes"
-export EMBER_SESSION="hermes-session-1" # recommended for non-fragile tracking
-hermes chat --base-url http://127.0.0.1:8080/v1 --pass-session-id -m "<model>" -q "hello"
+ember wrap hermes chat --pass-session-id -m "<model>" -q "hello"
 ```
 
 ## Kilo Code
 
-Configure a custom OpenAI-compatible provider block pointing `baseURL` to `http://127.0.0.1:8080/v1` in `kilo.jsonc`, and set `EMBER_PROJECT` and `EMBER_AGENT=kilocode`.
+Configure a custom OpenAI-compatible provider block pointing `baseURL` to `http://127.0.0.1:8080/v1` in `kilo.jsonc`, and set the custom headers `X-Ember-Project` and `X-Ember-Agent` if your version supports them.
 
 ## Aider
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-export OPENAI_API_BASE=http://127.0.0.1:8080/v1
-export EMBER_PROJECT="$(pwd)"
-export EMBER_AGENT="aider"
+ember wrap aider
 ```
+
+## OpenCode JSONC
+
+Keep the existing model provider and add the proxy URL under its `providers.<id>.settings.baseURL` and the Ember tracking headers under `providers.<id>.headers`. Older configurations use `provider.<id>.options.baseURL` and `provider.<id>.options.headers`. Use an API-key-backed provider supported by your Ember daemon.
 
 ## Cursor / Windsurf
 
