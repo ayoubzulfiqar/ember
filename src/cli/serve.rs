@@ -6,10 +6,12 @@ use crate::session::store::SqliteStore;
 use crate::session::write_behind::WriteBehind;
 use crate::util::{now_unix_nanos, pid_file_path};
 use anyhow::Result;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Result<()> {
     let started = Instant::now();
@@ -35,9 +37,12 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         .unwrap_or(0);
     tracing::debug!(preloaded, "preloaded recent sessions into DashMap");
 
-    let (write_behind, wb_handle) = WriteBehind::spawn(store.clone(), cfg.storage.durable);
+    let (write_behind, mut wb_handle) = WriteBehind::spawn(store.clone(), cfg.storage.durable);
     let keepalive = KeepaliveRegistry::new();
-    let client = reqwest::Client::builder().build()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(90))
+        .build()?;
 
     let _watcher = watch::start_watcher(Arc::clone(&config_store), vec![config_store.path()]);
 
@@ -82,12 +87,29 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         bind_addr
     );
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    let serve_result = {
+        let shutdown = CancellationToken::new();
+        let server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .into_future();
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut server => result,
+            () = shutdown_signal() => {
+                shutdown.cancel();
+                match tokio::time::timeout(Duration::from_secs(30), &mut server).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!("HTTP requests exceeded the graceful shutdown deadline");
+                        Ok(())
+                    }
+                }
+            }
+        }
+    };
 
     // Clean shutdown: cancel keepalives, flush dirty sessions, drain write-behind, remove PID file.
     keepalive.cancel_all();
@@ -99,9 +121,15 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         ));
     }
     drop(write_behind);
-    let _ = wb_handle.await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut wb_handle)
+        .await
+        .is_err()
+    {
+        wb_handle.abort();
+        tracing::warn!("telemetry writer exceeded the shutdown deadline");
+    }
     let _ = std::fs::remove_file(&pid_path);
-    Ok(())
+    Ok(serve_result?)
 }
 
 async fn shutdown_signal() {

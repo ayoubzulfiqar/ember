@@ -16,5 +16,5 @@ Ember uses a strict three-store split so the request hot path stays below 3ms p9
 6. Run pure `router::decide()` to choose `KeepWarm`, `SwitchCold`, or `PassThrough`.
 7. Optionally rewrite `model` (if switched) and run opt-in fail-open compaction (if triggered).
 8. Forward request to upstream provider with pass-through auth/provider headers verbatim.
-9. Stream SSE response chunks while parsing only usage-bearing events (`message_start`/`message_delta`, OpenAI `usage`, Gemini `usageMetadata`), or parse non-streaming JSON.
+9. Stream SSE response chunks with downstream backpressure while inspecting provider events for usage and completion, or parse non-streaming JSON. A dropped or unfinished stream does not advance the session.
 10. Update `CachedSession`, enqueue `TurnRecord` + session snapshot to `WriteBehind`, and optionally schedule Anthropic keepalive.

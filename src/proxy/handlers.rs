@@ -36,7 +36,6 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -871,105 +870,77 @@ async fn handle_tracked_post(
     let auth_header = get_header_ci(&headers, "authorization").map(String::from);
     let api_key_header = get_header_ci(&headers, "x-api-key").map(String::from);
 
-    if upstream_is_sse || (is_streaming && status.is_success()) {
-        let capture_enabled = std::env::var("EMBER_CAPTURE_DIR")
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let captured_buf = if capture_enabled {
-            Some(Arc::new(parking_lot::Mutex::new(Vec::<u8>::new())))
-        } else {
-            None
-        };
-        let captured_for_cb = captured_buf.clone();
-
-        let (tx, rx) = mpsc::channel::<Result<Bytes, axum::Error>>(64);
-        let upstream_stream = upstream.bytes_stream();
-        let state_bg = state.clone();
-        let session_bg = Arc::clone(&session);
-        let provider_bg = Arc::clone(provider);
-        let cfg_bg = Arc::clone(&cfg);
-        let proj_hash_bg = proj_hash.clone();
-        let agent_bg = agent.clone();
-        let session_id_bg = session_id.clone();
-        let req_model_bg = requested_model.clone();
-        let used_model_bg = model_used.clone();
-        let prov_name_bg = provider_used_name.clone();
-        let dec_str = decision.as_decision_str().to_string();
-        let pred_str = decision.prediction_str().to_string();
-
-        tokio::spawn(async move {
-            let tx_clone = tx.clone();
-            let usage = sse::forward_sse(
-                upstream_stream,
-                move |chunk| {
-                    if let Some(buf) = &captured_for_cb {
-                        buf.lock().extend_from_slice(&chunk);
-                    }
-                    tx_clone.try_send(Ok(chunk)).map_err(|_| {
-                        axum::Error::new(std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "client disconnected",
-                        ))
-                    })
-                },
-                provider_bg.as_ref(),
-            )
-            .await;
-            drop(tx);
-
-            if let Some(buf) = captured_buf {
-                maybe_capture_response(provider_bg.name(), &session_id_bg, "sse", &buf.lock());
-            }
-
-            let finalize_nanos = now_unix_nanos();
-            finalize_turn(
-                &state_bg,
-                &session_bg,
-                &cfg_bg,
-                project_write,
-                &proj_hash_bg,
-                &agent_bg,
-                &session_id_bg,
-                &req_model_bg,
-                &used_model_bg,
-                &prov_name_bg,
-                pause_seconds,
-                usage,
-                &dec_str,
-                &pred_str,
-                compacted,
-                compaction_cost_usd,
-                derived_from_body,
-                finalize_nanos,
-                ttl_nanos,
-                no_keepalive,
-                auth_header,
-                api_key_header,
-            );
-        });
-
-        let mut resp = Response::builder().status(status);
-        if let Some(ct) = content_type {
-            resp = resp.header("content-type", ct);
-        } else {
-            resp = resp.header("content-type", "text/event-stream");
-        }
-        resp = copy_rate_limit_headers(&upstream_headers, resp);
-        resp = apply_ember_headers(
-            resp,
+    let upstream_is_json = content_type
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/json") || value.contains("+json"));
+    if upstream_is_sse || (is_streaming && !upstream_is_json) {
+        let capture =
+            std::env::var("EMBER_CAPTURE_DIR").is_ok_and(|value| !value.trim().is_empty());
+        let decision_str = decision.as_decision_str();
+        let prediction = decision.prediction_str();
+        let response = copy_rate_limit_headers(
+            &upstream_headers,
+            Response::builder().status(status).header(
+                "content-type",
+                content_type
+                    .filter(|_| upstream_is_sse)
+                    .unwrap_or_else(|| HeaderValue::from_static("text/event-stream")),
+            ),
+        );
+        let response = apply_ember_headers(
+            response,
             &session_id,
             &proj_hash,
-            decision.prediction_str(),
-            decision.as_decision_str(),
+            prediction,
+            decision_str,
             &model_used,
             compacted,
             None,
         );
-        let stream = futures::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        resp.body(Body::from_stream(stream))
-            .map_err(|e| ProxyError::Internal(e.into()))
+        let provider = Arc::clone(provider);
+        let capture_provider = provider.name();
+        let stream = sse::relay(
+            upstream.bytes_stream(),
+            provider,
+            capture,
+            move |usage, captured| async move {
+                if let Some(captured) = captured {
+                    let id = session_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        maybe_capture_response(capture_provider, &id, "sse", &captured);
+                    })
+                    .await;
+                }
+                finalize_turn(
+                    &state,
+                    &session,
+                    &cfg,
+                    project_write,
+                    &proj_hash,
+                    &agent,
+                    &session_id,
+                    &requested_model,
+                    &model_used,
+                    &provider_used_name,
+                    pause_seconds,
+                    usage.unwrap_or_default(),
+                    decision_str,
+                    prediction,
+                    compacted,
+                    compaction_cost_usd,
+                    derived_from_body,
+                    now_unix_nanos(),
+                    ttl_nanos,
+                    no_keepalive,
+                    auth_header,
+                    api_key_header,
+                );
+            },
+        );
+        response
+            .body(Body::from_stream(stream))
+            .map_err(|error| ProxyError::Internal(error.into()))
     } else {
         let resp_bytes = upstream.bytes().await?;
         maybe_capture_response(provider.name(), &session_id, "json", &resp_bytes);

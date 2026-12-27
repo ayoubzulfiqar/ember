@@ -20,6 +20,7 @@ toml = "0.8"
 
 # Streaming
 bytes = "1"
+memchr = "2"
 futures = "0.3"
 eventsource-stream = "0.2"
 async-stream = "0.3"

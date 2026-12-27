@@ -467,6 +467,7 @@ dependencies = [
  "globset",
  "hex",
  "hyper",
+ "memchr",
  "notify",
  "parking_lot 0.12.5",
  "r2d2",

@@ -563,3 +563,39 @@ async fn rejected_upstream_turn_does_not_advance_session() {
     assert_eq!(cached.turn_count(), 1);
     assert_eq!(cached.last_turn_at_nanos(), old_timestamp);
 }
+
+#[tokio::test]
+async fn unfinished_anthropic_stream_reports_a_body_error() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut cfg = Config::default();
+    cfg.providers.anthropic.base_url = upstream.uri();
+    let srv = TestServer::start_in_memory(cfg).await;
+
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().to_str().unwrap();
+    let result = srv
+        .client
+        .post(format!("{}/v1/messages", srv.base_url))
+        .header("x-ember-project", project)
+        .header("x-ember-agent", "test")
+        .header("x-ember-session", "unfinished")
+        .json(&json!({"model": "claude-sonnet-4-5", "stream": true}))
+        .send()
+        .await;
+    match result {
+        Ok(response) => assert!(response.bytes().await.is_err()),
+        Err(error) => assert!(error.is_request()),
+    }
+    let key = ember::session::key::SessionKey::new(&project_hash(project), "test", "unfinished");
+    assert_eq!(srv.state.cache.get(&key).unwrap().turn_count(), 0);
+}
