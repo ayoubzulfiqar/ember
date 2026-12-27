@@ -137,6 +137,10 @@ impl CachedSession {
         *self.last_provider.write() = Some(provider);
     }
 
+    pub fn last_provider(&self) -> Option<Arc<str>> {
+        self.last_provider.read().clone()
+    }
+
     pub fn turn_count(&self) -> u32 {
         self.turn_count.load(Ordering::Relaxed)
     }

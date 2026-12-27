@@ -63,6 +63,22 @@ pub fn decide(
     requested_model: &str,
     now_unix_nanos: u64,
 ) -> RouteDecision {
+    decide_compatible(cfg, ttl, session, requested_model, now_unix_nanos, |_| true)
+}
+
+pub(crate) fn decide_compatible(
+    cfg: &RoutingConfig,
+    ttl: &TtlRegistry,
+    session: Option<&CachedSession>,
+    requested_model: &str,
+    now_unix_nanos: u64,
+    compatible: impl Fn(&str) -> bool,
+) -> RouteDecision {
+    if cfg.strategy == "pass_through" {
+        return RouteDecision::PassThrough {
+            reason: "routing_disabled",
+        };
+    }
     let Some(session) = session else {
         return RouteDecision::PassThrough {
             reason: "first_turn",
@@ -83,11 +99,11 @@ pub fn decide(
         };
     }
 
-    let model_ttl = ttl.for_model(requested_model);
+    let last_model = session.last_model().filter(|model| compatible(model));
+    let model_ttl = ttl.for_model(last_model.as_deref().unwrap_or(requested_model));
     if gap <= model_ttl {
         let model = if cfg.cache_aware.keep_warm {
-            session
-                .last_model()
+            last_model
                 .map(|m| m.to_string())
                 .unwrap_or_else(|| requested_model.to_string())
         } else {
@@ -100,7 +116,12 @@ pub fn decide(
     }
 
     // Cache is cold: route to the first configured cold-tier candidate.
-    if let Some(candidate) = cfg.cache_aware.cold_tier_order.first() {
+    if let Some(candidate) = cfg
+        .cache_aware
+        .cold_tier_order
+        .iter()
+        .find(|model| compatible(model))
+    {
         return RouteDecision::SwitchCold {
             from: requested_model.to_string(),
             to: candidate.clone(),

@@ -653,6 +653,12 @@ impl Config {
 
     /// Validate all fields, failing fast with clear messages.
     pub fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.routing.strategy.as_str(),
+            "cache_aware" | "pass_through"
+        ) {
+            bail!("routing.strategy must be cache_aware or pass_through");
+        }
         for (name, path) in &self.server.projects {
             if name.trim().is_empty() || !path.is_absolute() {
                 bail!("server.projects requires nonempty names and absolute directory paths");

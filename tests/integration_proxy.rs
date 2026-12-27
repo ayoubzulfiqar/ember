@@ -52,8 +52,15 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
     cfg.providers.anthropic.base_url = mock.uri();
     cfg.cache_ttl
         .models
-        .insert("gemini/helium".into(), "120s".into());
-    cfg.routing.cache_aware.cold_tier_order = vec!["gemini/hydrogen".into()];
+        .insert("anthropic/claude-sonnet-4-5".into(), "120s".into());
+    cfg.routing.cache_aware.cold_tier_order = vec![
+        "gemini/hydrogen".into(),
+        "anthropic/claude-haiku-test".into(),
+    ];
+    cfg.pricing.insert(
+        "anthropic/claude-haiku-test".into(),
+        cfg.pricing["anthropic/claude-sonnet-4-5"].clone(),
+    );
 
     let srv = TestServer::start_in_memory(cfg).await;
     let proj = tempfile::tempdir().unwrap();
@@ -62,7 +69,7 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
 
     // Turn 1: first_turn -> pass_through
     let req_body = json!({
-        "model": "gemini/helium",
+        "model": "anthropic/claude-sonnet-4-5",
         "messages": [{"role": "user", "content": "Hello Ember"}]
     });
     let r1 = srv
@@ -79,7 +86,7 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
     assert_eq!(r1.status(), 200);
     assert_eq!(r1.headers()["x-ember-prediction"], "first_turn");
     assert_eq!(r1.headers()["x-ember-route-decision"], "pass_through");
-    assert_eq!(r1.headers()["x-ember-model"], "gemini/helium");
+    assert_eq!(r1.headers()["x-ember-model"], "anthropic/claude-sonnet-4-5");
     let session_id = r1.headers()["x-ember-session"]
         .to_str()
         .unwrap()
@@ -89,7 +96,7 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
     let cached = srv.state.cache.get_by_storage_id(&session_id).unwrap();
     cached.set_last_turn_at_nanos(now_unix_nanos() - Duration::from_secs(180).as_nanos() as u64);
 
-    // Turn 2: cold -> switches to gemini/hydrogen
+    // Turn 2: cold -> switches to anthropic/claude-haiku-test
     let r2 = srv
         .client
         .post(format!("{}/v1/messages", srv.base_url))
@@ -104,7 +111,7 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
     assert_eq!(r2.status(), 200);
     assert_eq!(r2.headers()["x-ember-prediction"], "cold");
     assert_eq!(r2.headers()["x-ember-route-decision"], "switch");
-    assert_eq!(r2.headers()["x-ember-model"], "gemini/hydrogen");
+    assert_eq!(r2.headers()["x-ember-model"], "anthropic/claude-haiku-test");
 
     // Allow durable spawn_blocking writes to settle
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -492,4 +499,67 @@ async fn token_authenticated_proxy_uses_registered_project() {
     assert_eq!(response.headers()["x-ember-project-hash"], hash);
     let requests = upstream.received_requests().await.unwrap();
     assert!(!requests[0].headers.contains_key("x-ember-proxy-token"));
+}
+
+#[tokio::test]
+async fn rejected_upstream_turn_does_not_advance_session() {
+    use wiremock::matchers::body_json;
+
+    let upstream = MockServer::start().await;
+    let accepted =
+        json!({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hello"}]});
+    let rejected =
+        json!({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "invalid"}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(accepted.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "usage": {"input_tokens": 10, "output_tokens": 4}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(rejected.clone()))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"message": "invalid"}})),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut cfg = Config::default();
+    cfg.providers.anthropic.base_url = upstream.uri();
+    let srv = TestServer::start_in_memory(cfg).await;
+    let url = format!("{}/v1/messages", srv.base_url);
+    let first = srv
+        .client
+        .post(&url)
+        .header("x-ember-session", "rejected")
+        .json(&accepted)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let cached = srv
+        .state
+        .cache
+        .get_by_storage_id(first.headers()["x-ember-session"].to_str().unwrap())
+        .unwrap();
+    let old_timestamp = now_unix_nanos() - Duration::from_secs(301).as_nanos() as u64;
+    cached.set_last_turn_at_nanos(old_timestamp);
+
+    let second = srv
+        .client
+        .post(&url)
+        .header("x-ember-session", "rejected")
+        .json(&rejected)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 400);
+    assert_eq!(second.headers()["x-ember-route-decision"], "pass_through");
+    assert_eq!(second.headers()["x-ember-prediction"], "cold");
+    assert_eq!(cached.turn_count(), 1);
+    assert_eq!(cached.last_turn_at_nanos(), old_timestamp);
 }

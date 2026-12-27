@@ -431,27 +431,47 @@ pub async fn mgmt_config_get(
 // Proxy endpoints
 // ============================================================
 
+struct ProxyUpstream {
+    id: String,
+    adapter: Arc<dyn Provider>,
+}
+
+impl ProxyUpstream {
+    fn supports_routing_to(&self, model: &str) -> bool {
+        match model.split_once('/') {
+            Some((namespace, model)) => namespace == self.id && !model.is_empty(),
+            None => self.id == self.adapter.name() && infer_provider(model) == self.id,
+        }
+    }
+}
+
 fn resolve_provider_adapter(
     cfg: &crate::config::Config,
     headers: &HeaderMap,
-    default_kind: &str,
-) -> Arc<dyn Provider> {
-    if let Some(name) = get_header_ci(headers, X_EMBER_PROVIDER) {
-        if let Some(ep) = cfg.providers.get(name.trim()) {
-            return match ep.adapter_kind(default_kind) {
-                "anthropic" => Arc::new(AnthropicProvider::new(ep.base_url.clone())),
-                "gemini" => Arc::new(GeminiProvider::new(ep.base_url.clone())),
-                _ => Arc::new(OpenAiProvider::new(ep.base_url.clone())),
-            };
-        }
+    protocol: &str,
+) -> Result<ProxyUpstream, ProxyError> {
+    let name = get_header_ci(headers, X_EMBER_PROVIDER)
+        .map(str::trim)
+        .unwrap_or(protocol);
+    let endpoint = cfg
+        .providers
+        .get(name)
+        .ok_or_else(|| ProxyError::BadRequest("unknown upstream provider".into()))?;
+    if endpoint.adapter_kind(protocol) != protocol {
+        return Err(ProxyError::BadRequest(
+            "upstream provider uses a different API protocol".into(),
+        ));
     }
-    match default_kind {
-        "anthropic" => Arc::new(AnthropicProvider::new(
-            cfg.providers.anthropic.base_url.clone(),
-        )),
-        "gemini" => Arc::new(GeminiProvider::new(cfg.providers.gemini.base_url.clone())),
-        _ => Arc::new(OpenAiProvider::new(cfg.providers.openai.base_url.clone())),
-    }
+    let url = endpoint.base_url.clone();
+    let adapter: Arc<dyn Provider> = match protocol {
+        "anthropic" => Arc::new(AnthropicProvider::new(url)),
+        "gemini" => Arc::new(GeminiProvider::new(url)),
+        _ => Arc::new(OpenAiProvider::new(url)),
+    };
+    Ok(ProxyUpstream {
+        id: name.to_owned(),
+        adapter,
+    })
 }
 
 pub(super) async fn anthropic_messages(
@@ -460,7 +480,7 @@ pub(super) async fn anthropic_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "anthropic");
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "anthropic")?;
     handle_tracked_post(
         state,
         project_access,
@@ -479,7 +499,7 @@ pub(super) async fn openai_chat(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai");
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai")?;
     handle_tracked_post(
         state,
         project_access,
@@ -498,7 +518,7 @@ pub(super) async fn openai_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai");
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "openai")?;
     handle_tracked_post(
         state,
         project_access,
@@ -518,7 +538,7 @@ pub(super) async fn gemini_generate(
     Path(model_action): Path<String>,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let provider = resolve_provider_adapter(&state.config.load(), &headers, "gemini");
+    let provider = resolve_provider_adapter(&state.config.load(), &headers, "gemini")?;
     let (model, is_stream) = if let Some(m) = model_action.strip_suffix(":streamGenerateContent") {
         (m.to_string(), true)
     } else if let Some(m) = model_action.strip_suffix(":generateContent") {
@@ -551,8 +571,8 @@ pub async fn proxy_embeddings(
     body: Bytes,
 ) -> Result<Response, ProxyError> {
     let cfg = state.config.load();
-    let provider = OpenAiProvider::new(cfg.providers.openai.base_url.clone());
-    let url = provider.endpoint_for("/v1/embeddings");
+    let provider = resolve_provider_adapter(&cfg, &headers, "openai")?;
+    let url = provider.adapter.endpoint_for("/v1/embeddings");
     passthrough_request(
         &state.client,
         reqwest::Method::POST,
@@ -570,11 +590,9 @@ pub async fn proxy_models_get(
     let cfg = state.config.load();
     let is_anthropic =
         headers.contains_key("x-api-key") || headers.contains_key("anthropic-version");
-    let url = if is_anthropic {
-        AnthropicProvider::new(cfg.providers.anthropic.base_url.clone()).endpoint_for("/v1/models")
-    } else {
-        OpenAiProvider::new(cfg.providers.openai.base_url.clone()).endpoint_for("/v1/models")
-    };
+    let protocol = if is_anthropic { "anthropic" } else { "openai" };
+    let provider = resolve_provider_adapter(&cfg, &headers, protocol)?;
+    let url = provider.adapter.endpoint_for("/v1/models");
     passthrough_request(&state.client, reqwest::Method::GET, &url, &headers, None).await
 }
 
@@ -609,10 +627,11 @@ async fn handle_tracked_post(
     project_access: ProjectAccess,
     headers: HeaderMap,
     body: Bytes,
-    provider: Arc<dyn Provider>,
+    selected: ProxyUpstream,
     endpoint_path: &str,
     gemini_override: Option<(String, bool)>,
 ) -> Result<Response, ProxyError> {
+    let provider = &selected.adapter;
     let now_nanos = now_unix_nanos();
     let now_ms = (now_nanos / 1_000_000) as i64;
 
@@ -646,7 +665,7 @@ async fn handle_tracked_post(
         (m, None)
     };
     let req_had_prefix = raw_model.contains('/');
-    let requested_model = normalize_model_name(&raw_model, provider.name());
+    let requested_model = normalize_model_name(&raw_model, &selected.id);
     let is_streaming = force_stream.unwrap_or_else(|| {
         parsed_body
             .get("stream")
@@ -699,26 +718,27 @@ async fn handle_tracked_post(
         RouteDecision::PassThrough {
             reason: "no_route_header",
         }
-    } else if existed {
-        router::decide(
-            &cfg.routing,
-            &ttl_registry,
-            Some(&session),
-            &requested_model,
-            now_nanos,
-        )
+    } else if !selected.supports_routing_to(&requested_model) {
+        RouteDecision::PassThrough {
+            reason: "model_outside_upstream_namespace",
+        }
     } else {
-        router::decide(
+        let routed_session = session
+            .last_provider()
+            .filter(|previous| previous.as_ref() == selected.id)
+            .and(existed.then_some(session.as_ref()));
+        router::decide_compatible(
             &cfg.routing,
             &ttl_registry,
-            None,
+            routed_session,
             &requested_model,
             now_nanos,
+            |model| selected.supports_routing_to(model),
         )
     };
 
     let model_used = decision.model_to_use(&requested_model).to_string();
-    let provider_used_name = infer_provider(&model_used).to_string();
+    let provider_used_name = selected.id.clone();
     let mut outbound_body: Bytes = body;
     let mut modified_json: Option<Value> = None;
 
@@ -777,19 +797,6 @@ async fn handle_tracked_post(
         }
     }
 
-    // Save prompt prefix for Anthropic keepalive.
-    if let Some(sys) = parsed_body.get("system") {
-        *session.last_system_prompt.write() = Some(sys.clone());
-    }
-    if let Some(msgs) = parsed_body.get("messages").and_then(|v| v.as_array()) {
-        if let Some(first_user) = msgs
-            .iter()
-            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        {
-            *session.last_first_user_msg.write() = Some(first_user.clone());
-        }
-    }
-
     // 9. Determine upstream URL
     let url = if gemini_override.is_some() {
         let bare = strip_provider_prefix(&model_used);
@@ -819,6 +826,40 @@ async fn handle_tracked_post(
         .map(|s| s.contains("text/event-stream"))
         .unwrap_or(false);
 
+    if !status.is_success() {
+        let response =
+            copy_rate_limit_headers(&upstream_headers, Response::builder().status(status));
+        let mut response = apply_ember_headers(
+            response,
+            &session_id,
+            &proj_hash,
+            decision.prediction_str(),
+            decision.as_decision_str(),
+            &model_used,
+            compacted,
+            None,
+        );
+        if let Some(content_type) = content_type {
+            response = response.header("content-type", content_type);
+        }
+        return response
+            .body(Body::from_stream(upstream.bytes_stream()))
+            .map_err(|error| ProxyError::Internal(error.into()));
+    }
+
+    // Save prompt prefix for Anthropic keepalive.
+    if let Some(sys) = parsed_body.get("system") {
+        *session.last_system_prompt.write() = Some(sys.clone());
+    }
+    if let Some(msgs) = parsed_body.get("messages").and_then(|v| v.as_array()) {
+        if let Some(first_user) = msgs
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        {
+            *session.last_first_user_msg.write() = Some(first_user.clone());
+        }
+    }
+
     let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
     let project_write = StoreWrite::UpsertProject {
         hash: proj_hash.clone(),
@@ -845,7 +886,7 @@ async fn handle_tracked_post(
         let upstream_stream = upstream.bytes_stream();
         let state_bg = state.clone();
         let session_bg = Arc::clone(&session);
-        let provider_bg = Arc::clone(&provider);
+        let provider_bg = Arc::clone(provider);
         let cfg_bg = Arc::clone(&cfg);
         let proj_hash_bg = proj_hash.clone();
         let agent_bg = agent.clone();
