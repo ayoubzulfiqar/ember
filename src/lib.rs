@@ -1,4 +1,5 @@
 pub mod agents;
+mod capture;
 pub mod cli;
 pub mod compaction;
 pub mod config;

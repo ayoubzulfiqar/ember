@@ -1,5 +1,4 @@
 use crate::agents::detect;
-use crate::compaction;
 use crate::config::ConfigStore;
 use crate::cost;
 use crate::keepalive::KeepaliveRegistry;
@@ -25,6 +24,7 @@ use crate::util::{
     format_duration, infer_provider, normalize_model_name, now_unix_ms, now_unix_nanos,
     parse_duration, strip_provider_prefix,
 };
+use crate::{capture, compaction};
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -624,21 +624,11 @@ fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
     )
 }
 
-fn maybe_capture_response(provider: &str, session_id: &str, ext: &str, data: &[u8]) {
-    let Ok(dir) = std::env::var("EMBER_CAPTURE_DIR") else {
-        return;
-    };
-    let dir = dir.trim();
-    if dir.is_empty() {
-        return;
+async fn save_capture(directory: std::path::PathBuf, format: capture::Format, bytes: Bytes) {
+    match tokio::task::spawn_blocking(move || capture::save(directory, format, &bytes)).await {
+        Ok(Ok(())) => {}
+        _ => tracing::warn!("could not write redacted provider capture"),
     }
-    let path = std::path::PathBuf::from(dir);
-    if std::fs::create_dir_all(&path).is_err() {
-        return;
-    }
-    let safe_sid = session_id.replace(':', "_");
-    let fname = format!("{}-{provider}-{safe_sid}.{ext}", now_unix_ms());
-    let _ = std::fs::write(path.join(fname), data);
 }
 
 async fn handle_tracked_post(
@@ -901,8 +891,7 @@ async fn handle_tracked_post(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("application/json") || value.contains("+json"));
     if upstream_is_sse || (is_streaming && !upstream_is_json) {
-        let capture =
-            std::env::var("EMBER_CAPTURE_DIR").is_ok_and(|value| !value.trim().is_empty());
+        let capture_directory = capture::destination();
         let decision_str = decision.as_decision_str();
         let prediction = decision.prediction_str();
         let response = copy_rate_limit_headers(
@@ -925,18 +914,13 @@ async fn handle_tracked_post(
             None,
         );
         let provider = Arc::clone(provider);
-        let capture_provider = provider.name();
         let stream = sse::relay(
             upstream.bytes_stream(),
             provider,
-            capture,
+            capture_directory.is_some(),
             move |usage, captured| async move {
-                if let Some(captured) = captured {
-                    let id = session_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        maybe_capture_response(capture_provider, &id, "sse", &captured);
-                    })
-                    .await;
+                if let (Some(directory), Some(bytes)) = (capture_directory, captured) {
+                    save_capture(directory, capture::Format::Sse, Bytes::from(bytes)).await;
                 }
                 finalize_turn(
                     &state,
@@ -972,7 +956,9 @@ async fn handle_tracked_post(
             .map_err(|error| ProxyError::Internal(error.into()))
     } else {
         let resp_bytes = upstream.bytes().await?;
-        maybe_capture_response(provider.name(), &session_id, "json", &resp_bytes);
+        if let Some(directory) = capture::destination() {
+            save_capture(directory, capture::Format::Json, resp_bytes.clone()).await;
+        }
         let parsed_usage = serde_json::from_slice::<Value>(&resp_bytes)
             .ok()
             .and_then(|j| provider.parse_usage(&j));

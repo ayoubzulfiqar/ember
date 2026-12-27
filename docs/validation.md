@@ -44,7 +44,9 @@ Then verify:
 1. `ember doctor --costs`
 2. `ember status --verbose`
 3. `ember costs attribution --since 1h --group-by pause_bucket`
-4. `ember capture redact /tmp/ember-captures/<file>.sse > tests/fixtures/real/<name>.sse`
+4. Copy the usage-only capture into `tests/fixtures/real/` if it contains the measurements you need.
+
+Ember saves only recognized usage counters and completion events in capture files. Use `ember capture redact` to apply the same filter to an existing JSON or SSE capture.
 
 ## Fragile Session Derivation
 
