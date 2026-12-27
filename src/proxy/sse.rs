@@ -156,7 +156,7 @@ pub(crate) fn relay<F>(
     on_complete: impl FnOnce(Option<Usage>, Option<Vec<u8>>) -> F + Send + 'static,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send
 where
-    F: Future<Output = ()> + Send,
+    F: Future<Output = io::Result<()>> + Send,
 {
     async_stream::try_stream! {
         let mut completion = Completion::default();
@@ -182,7 +182,7 @@ where
             }
             if observer.complete && !observer.failed {
                 if let Some(finish) = on_complete.take() {
-                    finish(observer.usage, captured.take()).await;
+                    finish(observer.usage, captured.take()).await?;
                     completion.mark("completed");
                 }
             }
@@ -192,7 +192,7 @@ where
             if observer.failed {
                 completion.mark("provider reported a stream error");
             } else if provider.name() == "gemini" && observer.saw_data {
-                finish(observer.usage, captured).await;
+                finish(observer.usage, captured).await?;
                 completion.mark("completed");
             } else {
                 completion.mark("upstream ended before completion");
@@ -258,6 +258,7 @@ mod tests {
         let (usage_tx, usage_rx) = tokio::sync::oneshot::channel();
         let output = relay(stream, provider, false, |usage, _| async move {
             usage_tx.send(usage).unwrap();
+            Ok(())
         });
         let collected = output.collect::<Vec<_>>().await;
         let output = collected

@@ -1,8 +1,7 @@
 use crate::session::state::{CompactionRecord, KeepaliveRecord, SessionSnapshot, TurnRecord};
 use crate::session::store::SqliteStore;
 use std::path::PathBuf;
-use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
@@ -19,109 +18,111 @@ pub enum StoreWrite {
     InsertKeepalive(KeepaliveRecord),
 }
 
+enum Command {
+    Write {
+        items: Vec<StoreWrite>,
+        done: Option<oneshot::Sender<anyhow::Result<()>>>,
+    },
+    Delete {
+        session_id: String,
+        done: oneshot::Sender<anyhow::Result<bool>>,
+    },
+    Barrier(oneshot::Sender<()>),
+    Stop,
+}
+
 #[derive(Clone)]
 pub struct WriteBehind {
-    tx: mpsc::Sender<StoreWrite>,
-    store: SqliteStore,
+    tx: mpsc::Sender<Command>,
     durable: bool,
 }
 
 impl WriteBehind {
     pub fn spawn(store: SqliteStore, durable: bool) -> (Self, JoinHandle<()>) {
-        let (tx, rx) = mpsc::channel::<StoreWrite>(1024);
-        let handle = tokio::spawn(flush_loop(store.clone(), rx));
-        (Self { tx, store, durable }, handle)
+        let (tx, rx) = mpsc::channel(256);
+        let handle = tokio::spawn(run_writer(store, rx));
+        (Self { tx, durable }, handle)
     }
 
-    /// Non-blocking enqueue. Drops on full queue (logs WARN) unless `durable = true`.
-    pub fn push(&self, item: StoreWrite) {
-        self.push_batch(vec![item]);
+    pub async fn push(&self, item: StoreWrite) -> anyhow::Result<()> {
+        self.push_batch(vec![item]).await
     }
 
-    /// Enqueue multiple dependent writes (e.g. project -> session -> turn) together
-    /// so durable mode executes them in a single ordered transaction with no FK races.
-    pub fn push_batch(&self, items: Vec<StoreWrite>) {
-        if items.is_empty() {
-            return;
-        }
+    /// Queue a whole transaction. Durable requests await its commit.
+    pub async fn push_batch(&self, items: Vec<StoreWrite>) -> anyhow::Result<()> {
         if self.durable {
-            let store = self.store.clone();
-            drop(tokio::task::spawn_blocking(move || {
-                if let Err(e) = store.apply_writes_batch(&items) {
-                    tracing::warn!(error = %e, "durable write batch failed");
-                }
-            }));
-            return;
-        }
-        for item in items {
-            if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(item) {
-                tracing::warn!("write-behind queue full; dropping telemetry record");
-            }
+            self.flush_sync(items).await
+        } else {
+            self.send(Command::Write { items, done: None }).await
         }
     }
 
-    /// Flush synchronously (used in tests and graceful shutdown).
     pub async fn flush_sync(&self, items: Vec<StoreWrite>) -> anyhow::Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.apply_writes_batch(&items)).await?
+        let (done, result) = oneshot::channel();
+        self.send(Command::Write {
+            items,
+            done: Some(done),
+        })
+        .await?;
+        result.await?
+    }
+
+    pub async fn barrier(&self) -> anyhow::Result<()> {
+        let (done, result) = oneshot::channel();
+        self.send(Command::Barrier(done)).await?;
+        Ok(result.await?)
+    }
+
+    pub async fn delete_session(&self, session_id: String) -> anyhow::Result<bool> {
+        let (done, result) = oneshot::channel();
+        self.send(Command::Delete { session_id, done }).await?;
+        result.await?
+    }
+
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        self.send(Command::Stop).await
     }
 
     pub fn is_durable(&self) -> bool {
         self.durable
     }
 
-    /// Drop sender clone? Callers drop `WriteBehind` and await the JoinHandle to drain cleanly.
-    pub fn sender(&self) -> &mpsc::Sender<StoreWrite> {
-        &self.tx
+    async fn send(&self, command: Command) -> anyhow::Result<()> {
+        self.tx
+            .send(command)
+            .await
+            .map_err(|_| anyhow::anyhow!("telemetry writer has stopped"))
     }
 }
 
-async fn flush_loop(store: SqliteStore, mut rx: mpsc::Receiver<StoreWrite>) {
-    let mut buffer = Vec::with_capacity(128);
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            n = rx.recv_many(&mut buffer, 128) => {
-                if n == 0 {
-                    break;
+async fn run_writer(store: SqliteStore, mut rx: mpsc::Receiver<Command>) {
+    while let Some(command) = rx.recv().await {
+        match command {
+            Command::Write { items, done } => {
+                let store = store.clone();
+                let result = tokio::task::spawn_blocking(move || store.apply_writes_batch(&items))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "telemetry transaction failed");
                 }
-                if buffer.len() >= 128 {
-                    let batch = std::mem::take(&mut buffer);
-                    let s = store.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = s.apply_writes_batch(&batch) {
-                            tracing::warn!(error = %e, count = batch.len(), "write-behind batch flush failed");
-                        }
-                    }).await;
+                if let Some(done) = done {
+                    let _ = done.send(result);
                 }
             }
-            _ = tick.tick() => {
-                if !buffer.is_empty() {
-                    let batch = std::mem::take(&mut buffer);
-                    let s = store.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = s.apply_writes_batch(&batch) {
-                            tracing::warn!(error = %e, count = batch.len(), "write-behind tick flush failed");
-                        }
-                    }).await;
-                }
+            Command::Delete { session_id, done } => {
+                let store = store.clone();
+                let result = tokio::task::spawn_blocking(move || store.delete_session(&session_id))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                let _ = done.send(result);
             }
+            Command::Barrier(done) => {
+                let _ = done.send(());
+            }
+            Command::Stop => rx.close(),
         }
-    }
-
-    // Drain anything remaining on shutdown.
-    if !buffer.is_empty() {
-        let s = store.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = s.apply_writes_batch(&buffer) {
-                tracing::warn!(error = %e, "write-behind shutdown flush failed");
-            }
-        })
-        .await;
     }
 }

@@ -203,7 +203,9 @@ impl SqliteStore {
                             cold_miss_usd = excluded.cold_miss_usd,
                             warm_model = excluded.warm_model,
                             warm_until_unix = excluded.warm_until_unix,
-                            status = excluded.status",
+                            status = excluded.status
+                         WHERE excluded.last_turn_at >= sessions.last_turn_at
+                           AND excluded.turn_count >= sessions.turn_count",
                         params![
                             s.id,
                             s.project_hash,

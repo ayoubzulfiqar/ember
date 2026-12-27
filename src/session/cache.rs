@@ -1,15 +1,21 @@
 use crate::session::key::SessionKey;
 use crate::session::state::{CachedSession, SessionSnapshot};
 use crate::session::store::SqliteStore;
+use crate::session::write_behind::WriteBehind;
 use crate::util::now_unix_nanos;
 use dashmap::DashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Mutex, MutexGuard};
+
+const SESSION_LOCKS: usize = 64;
 
 #[derive(Clone)]
 pub struct SessionCache {
     entries: Arc<DashMap<SessionKey, Arc<CachedSession>>>,
+    locks: Arc<[Mutex<()>; SESSION_LOCKS]>,
     max_entries: usize,
     session_ttl: Duration,
 }
@@ -18,6 +24,7 @@ impl SessionCache {
     pub fn new(max_entries: usize, session_ttl: Duration) -> Self {
         Self {
             entries: Arc::new(DashMap::new()),
+            locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             max_entries,
             session_ttl,
         }
@@ -42,10 +49,12 @@ impl SessionCache {
             if let Some(evict_key) = self
                 .entries
                 .iter()
+                .filter(|entry| Arc::strong_count(entry.value()) == 1)
                 .min_by_key(|e| e.value().last_turn_at_nanos())
                 .map(|e| e.key().clone())
             {
-                self.entries.remove(&evict_key);
+                self.entries
+                    .remove_if(&evict_key, |_, session| Arc::strong_count(session) == 1);
             }
         }
         self.entries.insert(session.key.clone(), session);
@@ -63,33 +72,42 @@ impl SessionCache {
         self.entries.is_empty()
     }
 
-    /// Return existing cached session, or load from SQLite once on miss, or create new.
+    pub(crate) async fn lock_session(&self, storage_id: &str) -> MutexGuard<'_, ()> {
+        let mut hasher = DefaultHasher::new();
+        storage_id.hash(&mut hasher);
+        self.locks[hasher.finish() as usize % SESSION_LOCKS]
+            .lock()
+            .await
+    }
+
+    /// Return the canonical cached session, loading from SQLite once on a miss.
     pub async fn get_or_load(
         &self,
         key: &SessionKey,
         store: &SqliteStore,
-    ) -> (Arc<CachedSession>, bool /*existed*/) {
+        writer: &WriteBehind,
+    ) -> anyhow::Result<(Arc<CachedSession>, bool)> {
         if let Some(existing) = self.get(key) {
-            return (existing, true);
+            return Ok((existing, true));
         }
 
         let storage_id = key.to_storage_id();
-        let store_clone = store.clone();
-        let loaded = tokio::task::spawn_blocking(move || store_clone.load_session(&storage_id))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .flatten();
-
-        if let Some(snap) = loaded {
-            let session = Arc::new(CachedSession::from_snapshot(snap));
-            self.insert(Arc::clone(&session));
-            return (session, true);
+        let _guard = self.lock_session(&storage_id).await;
+        if let Some(existing) = self.get(key) {
+            return Ok((existing, true));
         }
+        writer.barrier().await?;
+        let store = store.clone();
+        let loaded_id = storage_id.clone();
+        let loaded = tokio::task::spawn_blocking(move || store.load_session(&loaded_id)).await??;
 
-        let session = Arc::new(CachedSession::new(key.clone(), now_unix_nanos()));
+        let existed = loaded.is_some();
+        let session = Arc::new(match loaded {
+            Some(snapshot) => CachedSession::from_snapshot(snapshot),
+            None => CachedSession::new(key.clone(), now_unix_nanos()),
+        });
         self.insert(Arc::clone(&session));
-        (session, false)
+        Ok((session, existed))
     }
 
     /// Preload active sessions from the last `window` into memory at startup.
@@ -118,7 +136,10 @@ impl SessionCache {
         }
 
         for key in expired {
-            if let Some((_, session)) = self.entries.remove(&key) {
+            if let Some((_, session)) = self.entries.remove_if(&key, |_, session| {
+                Arc::strong_count(session) == 1
+                    && now_nanos.saturating_sub(session.last_turn_at_nanos()) > ttl_nanos
+            }) {
                 if session.dirty.swap(false, Ordering::Relaxed) {
                     dirty_snapshots.push(session.snapshot());
                 }

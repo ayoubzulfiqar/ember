@@ -691,3 +691,54 @@ async fn responses_endpoint_accounts_for_json_and_stream_usage() {
         }
     }
 }
+
+#[tokio::test]
+async fn concurrent_durable_turns_commit_before_response_and_reject_stale_snapshots() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "usage": {"input_tokens": 20, "output_tokens": 5}
+        })))
+        .expect(8)
+        .mount(&upstream)
+        .await;
+    let mut config = Config::default();
+    config.providers.anthropic.base_url = upstream.uri();
+    let srv = TestServer::start_in_memory(config).await;
+    let url = format!("{}/v1/messages", srv.base_url);
+
+    let requests = (0..8).map(|_| {
+        srv.client
+            .post(&url)
+            .header("x-ember-session", "concurrent")
+            .json(&json!({"model": "claude-sonnet-4-5"}))
+            .send()
+    });
+    let responses = futures::future::join_all(requests).await;
+    let session = responses[0].as_ref().unwrap().headers()["x-ember-session"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(responses
+        .into_iter()
+        .all(|response| response.unwrap().status() == 200));
+
+    let stored = srv.state.store.load_session(&session).unwrap().unwrap();
+    assert_eq!(stored.turn_count, 8);
+    assert_eq!(
+        srv.state
+            .store
+            .query_session_turns(&session, 20)
+            .unwrap()
+            .len(),
+        8
+    );
+    let mut stale = stored.clone();
+    stale.turn_count = 2;
+    stale.total_cost_usd = 0.0;
+    srv.state.store.update_session(&stale).unwrap();
+    let saved = srv.state.store.load_session(&session).unwrap().unwrap();
+    assert_eq!(saved.turn_count, 8);
+    assert_eq!(saved.total_cost_usd, stored.total_cost_usd);
+}

@@ -48,17 +48,11 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
 
     // Background session TTL sweep task (every 60s).
     let sweep_cache = cache.clone();
-    let sweep_wb = write_behind.clone();
     let sweep_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            let dirty = sweep_cache.sweep(now_unix_nanos());
-            for snap in dirty {
-                sweep_wb.push(crate::session::write_behind::StoreWrite::UpsertSession(
-                    snap,
-                ));
-            }
+            sweep_cache.sweep(now_unix_nanos());
         }
     });
 
@@ -111,19 +105,15 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         }
     };
 
-    // Clean shutdown: cancel keepalives, flush dirty sessions, drain write-behind, remove PID file.
     keepalive.cancel_all();
     sweep_task.abort();
-    let dirty = cache.take_dirty_snapshots();
-    for snap in dirty {
-        write_behind.push(crate::session::write_behind::StoreWrite::UpsertSession(
-            snap,
-        ));
-    }
-    drop(write_behind);
-    if tokio::time::timeout(Duration::from_secs(5), &mut wb_handle)
-        .await
-        .is_err()
+    if tokio::time::timeout(Duration::from_secs(5), async {
+        write_behind.shutdown().await?;
+        (&mut wb_handle).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .is_err()
     {
         wb_handle.abort();
         tracing::warn!("telemetry writer exceeded the shutdown deadline");

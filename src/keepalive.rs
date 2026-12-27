@@ -158,13 +158,18 @@ impl KeepaliveRegistry {
                     _ => (-1, 0.0),
                 };
 
-                write_behind.push(StoreWrite::InsertKeepalive(KeepaliveRecord {
-                    session_id: session_id.clone(),
-                    ts: now_unix_ms(),
-                    model: model.clone(),
-                    cost_usd,
-                    hit,
-                }));
+                if let Err(error) = write_behind
+                    .push(StoreWrite::InsertKeepalive(KeepaliveRecord {
+                        session_id: session_id.clone(),
+                        ts: now_unix_ms(),
+                        model: model.clone(),
+                        cost_usd,
+                        hit,
+                    }))
+                    .await
+                {
+                    tracing::warn!(%error, "failed to enqueue keepalive telemetry");
+                }
 
                 if hit == -1 {
                     break;

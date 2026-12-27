@@ -204,13 +204,25 @@ pub async fn mgmt_sessions_list(
     Ok(Json(sessions))
 }
 
+fn check_project_session(hash: &str, id: &str) -> Result<(), ProxyError> {
+    if id
+        .split_once(':')
+        .is_some_and(|(project, _)| project == hash)
+    {
+        Ok(())
+    } else {
+        Err(ProxyError::NotFound("session not found".into()))
+    }
+}
+
 pub async fn mgmt_session_get(
     State(state): State<AppState>,
     headers: HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
-    Path((_hash, id)): Path<(String, String)>,
+    Path((hash, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ProxyError> {
     check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    check_project_session(&hash, &id)?;
     let store = state.store.clone();
     let id_clone = id.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -238,17 +250,16 @@ pub async fn mgmt_session_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
-    Path((_hash, id)): Path<(String, String)>,
+    Path((hash, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ProxyError> {
     check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    check_project_session(&hash, &id)?;
+    let _guard = state.cache.lock_session(&id).await;
     state.keepalive.cancel(&id);
+    let deleted = state.write_behind.delete_session(id.clone()).await?;
     if let Some(cached) = state.cache.get_by_storage_id(&id) {
         state.cache.remove(&cached.key);
     }
-    let store = state.store.clone();
-    let deleted = tokio::task::spawn_blocking(move || store.delete_session(&id))
-        .await
-        .map_err(|e| ProxyError::Internal(e.into()))??;
     if !deleted {
         return Err(ProxyError::NotFound("session not found".into()));
     }
@@ -259,9 +270,10 @@ pub async fn mgmt_session_cost(
     State(state): State<AppState>,
     headers: HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
-    Path((_hash, id)): Path<(String, String)>,
+    Path((hash, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ProxyError> {
     check_admin_auth(&state, &headers, connect_info.as_ref())?;
+    check_project_session(&hash, &id)?;
     let store = state.store.clone();
     let cost_report = tokio::task::spawn_blocking(move || report::session_cost(&store, &id))
         .await
@@ -704,7 +716,10 @@ async fn handle_tracked_post(
     state.keepalive.cancel(&session_id);
 
     // 4. Load session from DashMap (or SQLite once on miss)
-    let (session, existed) = state.cache.get_or_load(&key, &state.store).await;
+    let (session, existed) = state
+        .cache
+        .get_or_load(&key, &state.store, &state.write_behind)
+        .await?;
     let pause_seconds = if existed && session.turn_count() > 0 {
         let gap_nanos = now_nanos.saturating_sub(session.last_turn_at_nanos());
         Some(gap_nanos as f64 / 1e9)
@@ -763,6 +778,12 @@ async fn handle_tracked_post(
         modified_json = Some(json_body);
     }
 
+    let project_write = StoreWrite::UpsertProject {
+        hash: proj_hash.clone(),
+        path: proj_path.clone(),
+        name: cfg.project.name.clone(),
+        ts_ms: now_ms,
+    };
     // 8. Compaction check (opt-in, bypassable via X-Ember-No-Compact)
     let no_compact = header_truthy(&headers, X_EMBER_NO_COMPACT);
     let est_tokens = compaction::estimate_request_tokens(&parsed_body);
@@ -785,16 +806,19 @@ async fn handle_tracked_post(
             compaction_cost_usd = outcome.cost_usd;
             outbound_body = Bytes::from(outcome.new_body);
             modified_json = None;
-            session.add_cost(outcome.cost_usd, 0.0);
-            state
-                .write_behind
-                .push(StoreWrite::InsertCompaction(CompactionRecord {
+            record_compaction(
+                &state,
+                &session,
+                project_write.clone(),
+                CompactionRecord {
                     session_id: session_id.clone(),
                     ts: now_ms,
                     tokens_before: outcome.tokens_before as i64,
                     tokens_after: outcome.tokens_after as i64,
                     cost_usd: outcome.cost_usd,
-                }));
+                },
+            )
+            .await?;
         }
     }
 
@@ -868,12 +892,6 @@ async fn handle_tracked_post(
     }
 
     let ttl_nanos = ttl_registry.for_model(&model_used).as_nanos() as u64;
-    let project_write = StoreWrite::UpsertProject {
-        hash: proj_hash.clone(),
-        path: proj_path.clone(),
-        name: cfg.project.name.clone(),
-        ts_ms: now_ms,
-    };
     let no_keepalive = header_truthy(&headers, X_EMBER_NO_KEEPALIVE);
     let auth_header = get_header_ci(&headers, "authorization").map(String::from);
     let api_key_header = get_header_ci(&headers, "x-api-key").map(String::from);
@@ -943,7 +961,10 @@ async fn handle_tracked_post(
                     no_keepalive,
                     auth_header,
                     api_key_header,
-                );
+                )
+                .await
+                .map_err(std::io::Error::other)?;
+                Ok(())
             },
         );
         response
@@ -980,7 +1001,8 @@ async fn handle_tracked_post(
             no_keepalive,
             auth_header,
             api_key_header,
-        );
+        )
+        .await?;
 
         let mut resp = Response::builder().status(status);
         if let Some(ct) = content_type {
@@ -1002,8 +1024,43 @@ async fn handle_tracked_post(
     }
 }
 
+async fn record_compaction(
+    state: &AppState,
+    session: &Arc<crate::session::state::CachedSession>,
+    project: StoreWrite,
+    compaction: CompactionRecord,
+) -> anyhow::Result<()> {
+    let _guard = state.cache.lock_session(&compaction.session_id).await;
+    if !is_current_session(state, session) {
+        return Ok(());
+    }
+    let mut snapshot = session.snapshot();
+    snapshot.total_cost_usd += compaction.cost_usd;
+    let cost = compaction.cost_usd;
+    state
+        .write_behind
+        .push_batch(vec![
+            project,
+            StoreWrite::UpsertSession(snapshot),
+            StoreWrite::InsertCompaction(compaction),
+        ])
+        .await?;
+    session.add_cost(cost, 0.0);
+    Ok(())
+}
+
+fn is_current_session(
+    state: &AppState,
+    session: &Arc<crate::session::state::CachedSession>,
+) -> bool {
+    state
+        .cache
+        .get(&session.key)
+        .is_some_and(|current| Arc::ptr_eq(&current, session))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn finalize_turn(
+async fn finalize_turn(
     state: &AppState,
     session: &Arc<crate::session::state::CachedSession>,
     cfg: &Arc<crate::config::Config>,
@@ -1026,7 +1083,7 @@ fn finalize_turn(
     no_keepalive: bool,
     auth_header: Option<String>,
     api_key_header: Option<String>,
-) -> Option<cost::TurnCost> {
+) -> anyhow::Result<Option<cost::TurnCost>> {
     let pricing = cost::lookup_pricing(&cfg.pricing, model_used);
     let accounting_status = match (&usage, &pricing) {
         (None, _) => AccountingStatus::MissingUsage,
@@ -1040,6 +1097,50 @@ fn finalize_turn(
     let usage = usage.unwrap_or_default();
     let ctx_tokens = usage.total_context_tokens();
 
+    let _guard = state.cache.lock_session(session_id).await;
+    if !is_current_session(state, session) {
+        return Ok(cost);
+    }
+    let now_nanos = now_nanos.max(session.last_turn_at_nanos().saturating_add(1));
+    let ts_ms = (now_nanos / 1_000_000) as i64;
+    let mut snapshot = session.snapshot();
+    snapshot.last_turn_at = ts_ms;
+    snapshot.last_model = Some(model_used.to_owned());
+    snapshot.last_provider = Some(provider_name.to_owned());
+    snapshot.context_tokens = ctx_tokens as i64;
+    snapshot.turn_count += 1;
+    snapshot.total_cost_usd += turn_cost.total_usd;
+    snapshot.cold_miss_usd += turn_cost.cold_miss_usd;
+    snapshot.warm_model = Some(model_used.to_owned());
+    snapshot.warm_until_unix = Some((now_nanos.saturating_add(ttl_nanos) / 1_000_000_000) as i64);
+    state
+        .write_behind
+        .push_batch(vec![
+            project_write,
+            StoreWrite::UpsertSession(snapshot),
+            StoreWrite::InsertTurn(TurnRecord {
+                session_id: session_id.to_string(),
+                project_hash: proj_hash.to_string(),
+                agent: agent.to_string(),
+                ts: ts_ms,
+                model_requested: model_requested.to_string(),
+                model_used: model_used.to_string(),
+                provider: provider_name.to_string(),
+                pause_seconds,
+                input_tokens: usage.input_tokens as i64,
+                cache_read_tokens: usage.cache_read_tokens as i64,
+                cache_create_tokens: usage.cache_create_tokens as i64,
+                output_tokens: usage.output_tokens as i64,
+                cost_usd: turn_cost.total_usd,
+                cold_miss_usd: turn_cost.cold_miss_usd,
+                route_decision: route_decision.to_string(),
+                cache_prediction: cache_prediction.to_string(),
+                compacted,
+                derived_from_body,
+                accounting_status,
+            }),
+        ])
+        .await?;
     session.record_turn(
         now_nanos,
         model_used,
@@ -1050,35 +1151,8 @@ fn finalize_turn(
         ttl_nanos,
         compacted,
     );
-
     *session.last_accounting.write() = accounting_status;
-
-    let ts_ms = (now_nanos / 1_000_000) as i64;
-    state.write_behind.push_batch(vec![
-        project_write,
-        StoreWrite::UpsertSession(session.snapshot()),
-        StoreWrite::InsertTurn(TurnRecord {
-            session_id: session_id.to_string(),
-            project_hash: proj_hash.to_string(),
-            agent: agent.to_string(),
-            ts: ts_ms,
-            model_requested: model_requested.to_string(),
-            model_used: model_used.to_string(),
-            provider: provider_name.to_string(),
-            pause_seconds,
-            input_tokens: usage.input_tokens as i64,
-            cache_read_tokens: usage.cache_read_tokens as i64,
-            cache_create_tokens: usage.cache_create_tokens as i64,
-            output_tokens: usage.output_tokens as i64,
-            cost_usd: turn_cost.total_usd,
-            cold_miss_usd: turn_cost.cold_miss_usd,
-            route_decision: route_decision.to_string(),
-            cache_prediction: cache_prediction.to_string(),
-            compacted,
-            derived_from_body,
-            accounting_status,
-        }),
-    ]);
+    session.dirty.store(false, Ordering::Relaxed);
 
     if !no_keepalive
         && provider_name == "anthropic"
@@ -1100,7 +1174,7 @@ fn finalize_turn(
         );
     }
 
-    cost
+    Ok(cost)
 }
 
 #[allow(clippy::too_many_arguments)]

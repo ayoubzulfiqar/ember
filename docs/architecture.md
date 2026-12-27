@@ -4,7 +4,7 @@ Ember uses a strict three-store split so the request hot path stays below 3ms p9
 
 1. **In-memory state (`DashMap`):** `SessionCache` holds `Arc<CachedSession>` entries keyed by `(project_hash, agent, conversation_id)`. Counters (`last_turn_at`, `context_tokens`, `turn_count`, `total_cost_usd`, `cold_miss_usd`) use lock-free atomics (`f64` stored as `u64` bits).
 2. **Configuration (`ArcSwap` + `LayerCache`):** Global config lives in `ArcSwap<Config>` for lock-free reads. Per-request 6-layer overrides (compiled defaults -> global -> global×agent -> project -> project×agent -> project×model) are cached in `DashMap` with mtime invalidation and `notify` watching.
-3. **Persistence (SQLite via `r2d2_sqlite` + `WriteBehind`):** A 4-connection WAL-mode SQLite pool stores `projects`, `sessions`, `turns`, `compactions`, and `keepalives`. Request handlers push telemetry into a bounded `mpsc` queue flushed in batches every 500ms or 128 items (or synchronously when `storage.durable = true`).
+3. **Persistence (SQLite via `r2d2_sqlite` + `WriteBehind`):** A 4-connection WAL-mode SQLite pool stores `projects`, `sessions`, `turns`, `compactions`, and `keepalives`. A single writer consumes a bounded queue in order. Each turn's dependent records commit together. The default mode waits for queue space, and `storage.durable = true` waits for SQLite to commit before returning a JSON response or forwarding the stream's completion.
 
 ## Request Lifecycle
 
