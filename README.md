@@ -2,7 +2,12 @@
 
 Every LLM provider has prompt caching. Every cache has a TTL. When you pause longer than the TTL, the next turn pays full fresh-input price — and for long sessions, that's where your token bill goes.
 
-`ember` is a local proxy that measures each model's cache TTL empirically, routes to cheaper models when your cache has gone cold, and shows you exactly what you're saving.
+`ember` is a local project-level cache-economics proxy that solves cold-cache cost in strict priority order — **the defaults are the hierarchy**:
+
+1. **Extend the provider's cache (Primary):** Anthropic keepalive is **on by default** (~50,000× win ratio); Gemini supports explicit `cachedContents` with up to a 1-hour TTL; optional proactive pre-warming keeps hot prefixes alive ahead of short pauses.
+2. **Coordinate across providers (Secondary):** Tracks prefix warmth per project (shared across all agents, never storing prompt content) and routes to `warm_alternatives` only when the target model is cold.
+3. **Substitute locally (Fallback):** Opt-in, project-scoped response cache serves exact-match read-only prompts from SQLite at `$0.00`.
+4. **Accept the miss (Last resort):** Forwards verbatim, records telemetry, and feeds continuous statistical TTL learning and pause prediction.
 
 Works with **any agent** (Claude Code, Codex CLI, Gemini CLI, Hermes, Kilo Code, Aider, OpenCode, Cursor, Windsurf, custom scripts) and **any provider** with prompt caching (Anthropic, Gemini, OpenAI, DeepSeek, Groq, Ollama, vLLM, or any compatible endpoint via the provider registry).
 
@@ -86,6 +91,11 @@ Cold-miss overhead: 20.4% of total spend
 
 ## Documentation
 
+- **Three-layer cache hierarchy:** [docs/cache-layers.md](docs/cache-layers.md)
+- **Response cache (local substitute):** [docs/response-cache.md](docs/response-cache.md)
+- **Prefix warmth tracker & cross-agent sharing:** [docs/warmth-tracker.md](docs/warmth-tracker.md)
+- **Auto-learning TTLs:** [docs/learning.md](docs/learning.md) · **Pause prediction:** [docs/prediction.md](docs/prediction.md)
+- **Subagent awareness:** [docs/subagents.md](docs/subagents.md) · **Advisor:** [docs/advisor.md](docs/advisor.md) · **Anomalies:** [docs/anomalies.md](docs/anomalies.md)
 - **Universal agent onboarding:** [docs/agents.md](docs/agents.md)
 - **Validation & case study:** [docs/validation.md](docs/validation.md) · [docs/case-study.md](docs/case-study.md)
 - **Savings measurement:** [docs/savings.md](docs/savings.md)

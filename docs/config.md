@@ -11,13 +11,31 @@ Ember resolves configuration across 6 layers (most specific wins):
 
 See [config.example.toml](../config.example.toml) for a complete template covering:
 - `[server]`: `bind`, `admin_token` (`${EMBER_ADMIN_TOKEN}`), `proxy_token` (`${EMBER_PROXY_TOKEN}`)
-- `[providers.anthropic|gemini|openai]`: `base_url`
+- `[providers.anthropic|gemini|openai]`: `base_url`, optional `type`, optional Gemini `caching = "implicit" | "explicit"` and `explicit_ttl = "600s"` (up to `3600s`)
 - `[cache_ttl]`: `enabled`, `default`, `[cache_ttl.models]` (glob patterns supported)
-- `[routing]`: `strategy = "cache_aware"` or `"pass_through"`, `cold_tier_order`, `keep_warm`
+- `[routing]`: `strategy = "cache_aware"` or `"pass_through"`, `warm_alternatives`, `keep_warm`, and `[routing.subagent]` (`enabled`, `model_override`, `inherit_parent_cache`)
 - `[compaction]`: `enabled`, `trigger_tokens`, `target_tokens`, `preserve_tokens`, `summary_model`, `preserve_patterns`
-- `[keepalive]`: `enabled`, `providers`, `window`, `max_pings`, `min_session_tokens`
+- `[keepalive]`: `enabled` (default **`true`** for Anthropic), `providers`, `window`, `max_pings`, `min_session_tokens`, `cost_warning_usd` (default `0.01`)
+- `[response_cache]`: `enabled` (default `false`), `ttl`, `max_size_mb`, `max_entries`, `cacheable_patterns`, `never_cache_patterns`, `redact_patterns`
+- `[prefix_tracker]`: `enabled` (default `true`)
+- `[ttl_learning]`: `enabled` (default `true`), `min_samples_per_bucket`, `learning_interval_seconds`, `auto_apply`, `sample_retention_days`
+- `[prediction]`: `enabled` (default `true`), `min_confidence`
+- `[prewarm]`: `enabled` (default `false`), `min_session_tokens`, `max_per_session`, `max_cost_usd`
+- `[agents.<name>]`: optional `response_cache = true`
 - `[pricing."<model>"]`: `input`, `cache_read`, `cache_create`, `output`, optional `provider_type`
 - `[storage]`: `path`, `durable`, `session_ttl`, `cache_max_entries`
+
+## Migration from v1.0.0 (`cold_tier_order` → `warm_alternatives`)
+
+In v1.1.0, `routing.cache_aware.cold_tier_order` is renamed to `routing.cache_aware.warm_alternatives`.
+
+The semantics changed: `warm_alternatives` is **not** a "cheaper tier" list — it is the list of models whose prompt cache can substitute when the target model's cache is cold. See [docs/cache-layers.md](cache-layers.md).
+
+Existing configs with `cold_tier_order` continue to work with a deprecation warning during the grace period. Migrate in place (with `.bak` backups):
+
+```bash
+ember config migrate --project .
+```
 
 Ember defaults to a loopback listener. Binding a non-loopback address requires a proxy token set in the global config or through `EMBER_PROXY_TOKEN`. When a token is configured, clients send it in `X-Ember-Proxy-Token` alongside their usual upstream credentials. Use a trusted HTTPS reverse proxy when requests cross a network. Management endpoints use a separate bearer token.
 

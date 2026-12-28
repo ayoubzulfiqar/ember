@@ -1,5 +1,48 @@
 # Changelog
 
+## v1.1.0 — Universal Project-Level Cache Layer
+
+Reframed ember around the four-step cache-fix hierarchy: **extend provider cache first → coordinate across providers second → substitute with ember's local cache third → accept the miss last**.
+
+### Phase A — Framing Correction
+- Renamed `routing.cache_aware.cold_tier_order` → `warm_alternatives` (breaking config change with deprecation warning grace period).
+- Added `ember config migrate` (rewrites `.ember/config.toml` and `~/.ember/default-config.toml` in place with `.bak` backups).
+- Flipped `keepalive.enabled` default to `true` (extend-first) with `keepalive.cost_warning_usd = 0.01` warning threshold per 5h window.
+- Added explicit Gemini `cachedContents` support (`caching = "explicit"`, `explicit_ttl = "600s"` up to `"3600s"`) with automatic create, reuse, prefix warmth recording, and idle DELETE cleanup.
+- Added `ember cache status`, `ember cache clear --project <hash> [--all]`, and `ember cache inspect --project <hash>`.
+
+### Phase B — Response Cache
+- Added project-scoped exact-match SQLite response cache (`response_cache` table + LRU eviction by entry count and byte size + 60s expiry sweep).
+- Added cacheability detection (`X-Ember-Response-Cache: allow|bypass`, `cacheable_patterns`, `never_cache_patterns`, `redact_patterns`, agent opt-in).
+- Added Option 2 streaming caching (collapses completed SSE responses into JSON, replayed with `X-Ember-Response-Cache: hit-streaming-collapsed`; partial/error streams never cached).
+- Added `/_ember/projects/:hash/response-cache/{stats,entries,:id,:id/replay}` APIs.
+
+### Phase C — Prefix Warmth Tracker
+- Added lock-free `PrefixWarmthTracker` backed by `prefixes` and `prefix_warmth` tables (hashes + metadata only, shared across agents within a project).
+- Reframed `cache_aware` routing to warm-first via `router::decide_warm_first()`.
+- Added `/_ember/projects/:hash/prefix-warmth{,/summary,/:prefix_id}` APIs.
+
+### Phase D — Auto-Learning TTLs
+- Added continuous passive TTL learning (`ttl_learning` module, `learned_ttls` and `ttl_samples` tables) with 7-day staleness fallback and confidence scoring.
+- Added `ember ttl learn`, `show-learned`, `apply-learned`, and `forget`.
+
+### Phase E — Predictive Pause Routing
+- Added statistical `PausePredictor`, adaptive keepalive suppression, `X-Ember-Next-Pause-Prediction` response header (after 2+ turns), and `ember predict status`.
+
+### Phase F — Subagent Awareness
+- Added parent-child detection (`X-Ember-Parent-Session` header → temporal+content overlap → rapid-fire burst), `parent_session_id`/`is_subagent`/`subagent_depth` columns, subagent cost aggregation in `ember sessions cost`, and `[routing.subagent]` `model_override`.
+
+### Phase G — Cost Advisor & Anomaly Detection
+- Added `ember advise [--project] [--apply-high] [--json]` implementing all 8 deterministic rules.
+- Added 5-minute anomaly detectors (`ttl_shift`, `cost_delta`, `latency_spike`, `error_spike`, `missing_traffic`) and `ember anomalies list|show|clear`.
+
+### Phase H — Proactive Pre-warming
+- Added trigger checks, cost/count caps, and usefulness tracking in `prewarm_events`.
+
+### Docs
+- Added [docs/cache-layers.md](docs/cache-layers.md), [docs/response-cache.md](docs/response-cache.md), [docs/warmth-tracker.md](docs/warmth-tracker.md), [docs/learning.md](docs/learning.md), [docs/prediction.md](docs/prediction.md), [docs/subagents.md](docs/subagents.md), [docs/advisor.md](docs/advisor.md), and [docs/anomalies.md](docs/anomalies.md).
+- Updated [README.md](README.md) and [docs/config.md](docs/config.md).
+
 ## v1.0.0 (includes v0.3.0 validation & ship prep)
 
 ### Universal Agent Onboarding & Provider Registry
