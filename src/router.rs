@@ -33,7 +33,11 @@ impl RouteDecision {
             RouteDecision::KeepWarm { .. } => "warm",
             RouteDecision::SwitchCold { .. } => "cold",
             RouteDecision::PassThrough { reason } if *reason == "first_turn" => "first_turn",
-            RouteDecision::PassThrough { reason } if *reason == "no_cold_tier" => "cold",
+            RouteDecision::PassThrough { reason }
+                if *reason == "no_cold_tier" || *reason == "no_warm_alternative" =>
+            {
+                "cold"
+            }
             RouteDecision::PassThrough { .. } => "warm",
         }
     }
@@ -64,6 +68,106 @@ pub fn decide(
     now_unix_nanos: u64,
 ) -> RouteDecision {
     decide_compatible(cfg, ttl, session, requested_model, now_unix_nanos, |_| true)
+}
+
+/// Reframed warm-first routing decision (Phase C.3):
+/// 1. If target model's prefix cache is warm (via tracker or session) -> stay.
+/// 2. If target model is cold -> check `warm_alternatives` against `warm_models` -> route to first warm alternative.
+/// 3. If no warm alternative is actually warm -> fall through so keepalive/prewarm/response-cache can handle it.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_warm_first(
+    cfg: &RoutingConfig,
+    ttl: &TtlRegistry,
+    session: Option<&CachedSession>,
+    requested_model: &str,
+    prefix_id: Option<&str>,
+    warm_models: &[String],
+    now_unix_nanos: u64,
+    compatible: impl Fn(&str) -> bool,
+) -> RouteDecision {
+    if cfg.strategy == "pass_through" {
+        return RouteDecision::PassThrough {
+            reason: "routing_disabled",
+        };
+    }
+
+    // 1. Target prefix already warm in project-level warmth tracker (cross-agent hit!).
+    if prefix_id.is_some() && warm_models.iter().any(|m| m == requested_model) {
+        tracing::info!(
+            target = %requested_model,
+            prefix = %prefix_id.unwrap_or("-"),
+            warm_on = ?warm_models,
+            decision = "stay",
+            reason = "prefix_warm",
+            "route_decision"
+        );
+        return RouteDecision::KeepWarm {
+            model: requested_model.to_string(),
+            reason: "cache_warm",
+        };
+    }
+
+    // 2. Session-level warmth check.
+    if let Some(s) = session {
+        if s.turn_count() > 0 && ttl.is_enabled() {
+            let last_model = s.last_model().filter(|m| compatible(m));
+            let model_ttl = ttl.for_model(last_model.as_deref().unwrap_or(requested_model));
+            let warm_until = s.warm_until.load(std::sync::atomic::Ordering::Relaxed);
+            let gap = Duration::from_nanos(now_unix_nanos.saturating_sub(s.last_turn_at_nanos()));
+            let is_warm = if warm_until > 0 && last_model.is_some() {
+                now_unix_nanos <= warm_until
+            } else {
+                gap <= model_ttl
+            };
+            if is_warm {
+                let model = if cfg.cache_aware.keep_warm {
+                    last_model
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| requested_model.to_string())
+                } else {
+                    requested_model.to_string()
+                };
+                return RouteDecision::KeepWarm {
+                    model,
+                    reason: "cache_warm",
+                };
+            }
+        }
+    }
+
+    // 3. Target is cold: prefer any warm alternative tracked in prefix_warmth.
+    if prefix_id.is_some() {
+        if let Some(alt) = cfg
+            .cache_aware
+            .warm_alternatives
+            .iter()
+            .find(|m| compatible(m) && warm_models.iter().any(|w| w == *m))
+        {
+            tracing::info!(
+                target = %requested_model,
+                prefix = %prefix_id.unwrap_or("-"),
+                warm_on = ?warm_models,
+                decision = %format!("route_to_{alt}"),
+                reason = "warm_alternative",
+                "route_decision"
+            );
+            return RouteDecision::SwitchCold {
+                from: requested_model.to_string(),
+                to: alt.clone(),
+                reason: "warm_alternative",
+            };
+        }
+    }
+
+    // 4. Fallback to session-only compatible decision when prefix tracker has no match.
+    decide_compatible(
+        cfg,
+        ttl,
+        session,
+        requested_model,
+        now_unix_nanos,
+        compatible,
+    )
 }
 
 pub(crate) fn decide_compatible(
@@ -123,22 +227,22 @@ pub(crate) fn decide_compatible(
         };
     }
 
-    // Cache is cold: route to the first configured cold-tier candidate.
+    // Cache is cold: route to the first configured warm alternative (fallback).
     if let Some(candidate) = cfg
         .cache_aware
-        .cold_tier_order
+        .warm_alternatives
         .iter()
         .find(|model| compatible(model))
     {
         return RouteDecision::SwitchCold {
             from: requested_model.to_string(),
             to: candidate.clone(),
-            reason: "cache_cold",
+            reason: "warm_alternative",
         };
     }
 
     RouteDecision::PassThrough {
-        reason: "no_cold_tier",
+        reason: "no_warm_alternative",
     }
 }
 
@@ -161,13 +265,14 @@ mod tests {
         })
     }
 
-    fn test_routing(cold_tier: Vec<&str>) -> RoutingConfig {
+    fn test_routing(warm_alts: Vec<&str>) -> RoutingConfig {
         RoutingConfig {
             strategy: "cache_aware".into(),
             cache_aware: CacheAwareConfig {
-                cold_tier_order: cold_tier.into_iter().map(String::from).collect(),
+                warm_alternatives: warm_alts.into_iter().map(String::from).collect(),
                 keep_warm: true,
             },
+            subagent: Default::default(),
         }
     }
 
@@ -270,7 +375,7 @@ mod tests {
             RouteDecision::SwitchCold {
                 from: "gemini/helium".into(),
                 to: "gemini/hydrogen".into(),
-                reason: "cache_cold"
+                reason: "warm_alternative"
             }
         );
         assert_eq!(d.as_decision_str(), "switch");
@@ -292,7 +397,7 @@ mod tests {
         assert_eq!(
             d,
             RouteDecision::PassThrough {
-                reason: "no_cold_tier"
+                reason: "no_warm_alternative"
             }
         );
         assert_eq!(d.prediction_str(), "cold");

@@ -95,6 +95,8 @@ impl KeepaliveRegistry {
         }
 
         let registry = self.clone();
+        let mut session_keepalive_cost = 0.0f64;
+        let cost_warning_usd = cfg.keepalive.cost_warning_usd;
         tokio::spawn(async move {
             for _ in 0..cfg.keepalive.max_pings {
                 let Some(request) = request.try_clone() else {
@@ -127,6 +129,16 @@ impl KeepaliveRegistry {
                     }
                     None => (-1, 0.0),
                 };
+                session_keepalive_cost += cost_usd;
+                if cost_warning_usd > 0.0 && session_keepalive_cost > cost_warning_usd {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        model = %model,
+                        keepalive_cost_usd = session_keepalive_cost,
+                        threshold_usd = cost_warning_usd,
+                        "session keepalive cost exceeded cost_warning_usd threshold in 5h window"
+                    );
+                }
                 let mut writes = vec![StoreWrite::InsertKeepalive(KeepaliveRecord {
                     session_id: session_id.clone(),
                     ts: (started / 1_000_000) as i64,

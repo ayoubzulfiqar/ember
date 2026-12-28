@@ -13,6 +13,8 @@ base_url = "https://api.anthropic.com"
 
 [providers.gemini]
 base_url = "https://generativelanguage.googleapis.com"
+caching = "implicit"                 # "implicit" (default) | "explicit"
+explicit_ttl = "600s"                # up to 3600s per Gemini docs
 
 [providers.openai]
 base_url = "https://api.openai.com/v1"
@@ -33,7 +35,8 @@ default = "300s"
 strategy = "cache_aware"
 
 [routing.cache_aware]
-cold_tier_order = ["gemini/hydrogen", "gemini/helium"]
+# Models whose prompt cache can substitute when the target model's cache is cold.
+warm_alternatives = ["gemini/hydrogen", "gemini/helium"]
 keep_warm = true
 
 [compaction]
@@ -49,11 +52,13 @@ preserve_patterns = [
 ]
 
 [keepalive]
-enabled = false
+# Extend-first default: Anthropic keepalive is on by default (~50,000x win ratio).
+enabled = true
 providers = ["anthropic"]
 window = "90s"
 max_pings = 3
 min_session_tokens = 50000
+cost_warning_usd = 0.01              # warn if session keepalive spend exceeds this in 5h
 
 [pricing."gemini/helium"]
 input = 1.50

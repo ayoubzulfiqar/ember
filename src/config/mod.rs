@@ -21,6 +21,12 @@ pub struct Config {
     pub routing: RoutingConfig,
     pub compaction: CompactionConfig,
     pub keepalive: KeepaliveConfig,
+    pub response_cache: ResponseCacheConfig,
+    pub prefix_tracker: PrefixTrackerConfig,
+    pub ttl_learning: TtlLearningConfig,
+    pub prediction: PredictionConfig,
+    pub prewarm: PrewarmConfig,
+    pub agents: BTreeMap<String, AgentBehaviorConfig>,
     pub pricing: BTreeMap<String, PricingEntry>,
     pub storage: StorageConfig,
 }
@@ -99,6 +105,12 @@ impl Default for Config {
             routing: RoutingConfig::default(),
             compaction: CompactionConfig::default(),
             keepalive: KeepaliveConfig::default(),
+            response_cache: ResponseCacheConfig::default(),
+            prefix_tracker: PrefixTrackerConfig::default(),
+            ttl_learning: TtlLearningConfig::default(),
+            prediction: PredictionConfig::default(),
+            prewarm: PrewarmConfig::default(),
+            agents: BTreeMap::new(),
             pricing,
             storage: StorageConfig::default(),
         }
@@ -172,14 +184,20 @@ impl Default for ProvidersConfig {
             anthropic: ProviderEndpointConfig {
                 base_url: "https://api.anthropic.com".to_string(),
                 provider_type: Some("anthropic".to_string()),
+                caching: None,
+                explicit_ttl: None,
             },
             gemini: ProviderEndpointConfig {
                 base_url: "https://generativelanguage.googleapis.com".to_string(),
                 provider_type: Some("gemini".to_string()),
+                caching: None,
+                explicit_ttl: None,
             },
             openai: ProviderEndpointConfig {
                 base_url: "https://api.openai.com/v1".to_string(),
                 provider_type: Some("openai".to_string()),
+                caching: None,
+                explicit_ttl: None,
             },
             custom: BTreeMap::new(),
         }
@@ -216,6 +234,12 @@ pub struct ProviderEndpointConfig {
     pub base_url: String,
     #[serde(default, rename = "type")]
     pub provider_type: Option<String>,
+    /// Caching mode for Gemini providers: `"implicit"` (default) or `"explicit"` (`cachedContents`).
+    #[serde(default)]
+    pub caching: Option<String>,
+    /// Explicit cache TTL (e.g. `"600s"`, up to `"3600s"` per Gemini docs).
+    #[serde(default)]
+    pub explicit_ttl: Option<String>,
 }
 
 impl ProviderEndpointConfig {
@@ -226,6 +250,17 @@ impl ProviderEndpointConfig {
             Some("openai") | Some("openai-compatible") => "openai",
             _ => fallback,
         }
+    }
+
+    pub fn is_explicit_caching(&self) -> bool {
+        self.caching
+            .as_deref()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("explicit"))
+    }
+
+    pub fn explicit_ttl_duration(&self) -> Result<Duration> {
+        let raw = self.explicit_ttl.as_deref().unwrap_or("600s");
+        parse_duration(raw)
     }
 }
 
@@ -252,6 +287,7 @@ impl Default for CacheTtlConfig {
 pub struct RoutingConfig {
     pub strategy: String,
     pub cache_aware: CacheAwareConfig,
+    pub subagent: SubagentRoutingConfig,
 }
 
 impl Default for RoutingConfig {
@@ -259,6 +295,25 @@ impl Default for RoutingConfig {
         Self {
             strategy: "cache_aware".to_string(),
             cache_aware: CacheAwareConfig::default(),
+            subagent: SubagentRoutingConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubagentRoutingConfig {
+    pub enabled: bool,
+    pub model_override: Option<String>,
+    pub inherit_parent_cache: bool,
+}
+
+impl Default for SubagentRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_override: None,
+            inherit_parent_cache: true,
         }
     }
 }
@@ -266,14 +321,15 @@ impl Default for RoutingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheAwareConfig {
-    pub cold_tier_order: Vec<String>,
+    /// Models whose prompt cache can substitute when the target model's cache is cold.
+    pub warm_alternatives: Vec<String>,
     pub keep_warm: bool,
 }
 
 impl Default for CacheAwareConfig {
     fn default() -> Self {
         Self {
-            cold_tier_order: vec!["gemini/hydrogen".to_string(), "gemini/helium".to_string()],
+            warm_alternatives: vec!["gemini/hydrogen".to_string(), "gemini/helium".to_string()],
             keep_warm: true,
         }
     }
@@ -316,16 +372,19 @@ pub struct KeepaliveConfig {
     pub window: String,
     pub max_pings: u32,
     pub min_session_tokens: u64,
+    /// Log a warning if a session's keepalive spend exceeds this amount in a 5h window.
+    pub cost_warning_usd: f64,
 }
 
 impl Default for KeepaliveConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             providers: vec!["anthropic".to_string()],
             window: "90s".to_string(),
             max_pings: 3,
             min_session_tokens: 50_000,
+            cost_warning_usd: 0.01,
         }
     }
 }
@@ -334,6 +393,114 @@ impl KeepaliveConfig {
     pub fn window_duration(&self) -> Result<Duration> {
         parse_duration(&self.window)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResponseCacheConfig {
+    pub enabled: bool,
+    pub ttl: String,
+    pub max_size_mb: u64,
+    pub max_entries: usize,
+    pub cacheable_patterns: Vec<String>,
+    pub never_cache_patterns: Vec<String>,
+    pub redact_patterns: Vec<String>,
+}
+
+impl Default for ResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl: "1h".to_string(),
+            max_size_mb: 100,
+            max_entries: 1000,
+            cacheable_patterns: vec![
+                r"^(read|show|list|what|summarize|explain|describe|find|search|locate|get)\b"
+                    .to_string(),
+            ],
+            never_cache_patterns: vec![
+                r"^(write|create|generate|apply|modify|edit|add|remove|delete|update|fix|refactor|rewrite)\b"
+                    .to_string(),
+            ],
+            redact_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrefixTrackerConfig {
+    pub enabled: bool,
+}
+
+impl Default for PrefixTrackerConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtlLearningConfig {
+    pub enabled: bool,
+    pub min_samples_per_bucket: usize,
+    pub learning_interval_seconds: u64,
+    pub auto_apply: bool,
+    pub sample_retention_days: u64,
+}
+
+impl Default for TtlLearningConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_samples_per_bucket: 20,
+            learning_interval_seconds: 300,
+            auto_apply: false,
+            sample_retention_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PredictionConfig {
+    pub enabled: bool,
+    pub min_confidence: f64,
+}
+
+impl Default for PredictionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_confidence: 0.3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrewarmConfig {
+    pub enabled: bool,
+    pub min_session_tokens: u64,
+    pub max_per_session: u32,
+    pub max_cost_usd: f64,
+}
+
+impl Default for PrewarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_session_tokens: 30_000,
+            max_per_session: 3,
+            max_cost_usd: 0.05,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentBehaviorConfig {
+    pub response_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +558,12 @@ pub struct ConfigFragment {
     pub routing: Option<RoutingFragment>,
     pub compaction: Option<CompactionFragment>,
     pub keepalive: Option<KeepaliveFragment>,
+    pub response_cache: Option<ResponseCacheFragment>,
+    pub prefix_tracker: Option<PrefixTrackerFragment>,
+    pub ttl_learning: Option<TtlLearningFragment>,
+    pub prediction: Option<PredictionFragment>,
+    pub prewarm: Option<PrewarmFragment>,
+    pub agents: Option<BTreeMap<String, AgentBehaviorFragment>>,
     pub pricing: Option<BTreeMap<String, PricingFragment>>,
     pub storage: Option<StorageFragment>,
 }
@@ -422,6 +595,8 @@ pub struct ProviderEndpointFragment {
     pub base_url: Option<String>,
     #[serde(rename = "type")]
     pub provider_type: Option<String>,
+    pub caching: Option<String>,
+    pub explicit_ttl: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -435,10 +610,20 @@ pub struct CacheTtlFragment {
 pub struct RoutingFragment {
     pub strategy: Option<String>,
     pub cache_aware: Option<CacheAwareFragment>,
+    pub subagent: Option<SubagentRoutingFragment>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubagentRoutingFragment {
+    pub enabled: Option<bool>,
+    pub model_override: Option<String>,
+    pub inherit_parent_cache: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheAwareFragment {
+    pub warm_alternatives: Option<Vec<String>>,
+    /// Deprecated alias for `warm_alternatives`.
     pub cold_tier_order: Option<Vec<String>>,
     pub keep_warm: Option<bool>,
 }
@@ -461,6 +646,51 @@ pub struct KeepaliveFragment {
     pub window: Option<String>,
     pub max_pings: Option<u32>,
     pub min_session_tokens: Option<u64>,
+    pub cost_warning_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResponseCacheFragment {
+    pub enabled: Option<bool>,
+    pub ttl: Option<String>,
+    pub max_size_mb: Option<u64>,
+    pub max_entries: Option<usize>,
+    pub cacheable_patterns: Option<Vec<String>>,
+    pub never_cache_patterns: Option<Vec<String>>,
+    pub redact_patterns: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrefixTrackerFragment {
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TtlLearningFragment {
+    pub enabled: Option<bool>,
+    pub min_samples_per_bucket: Option<usize>,
+    pub learning_interval_seconds: Option<u64>,
+    pub auto_apply: Option<bool>,
+    pub sample_retention_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PredictionFragment {
+    pub enabled: Option<bool>,
+    pub min_confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrewarmFragment {
+    pub enabled: Option<bool>,
+    pub min_session_tokens: Option<u64>,
+    pub max_per_session: Option<u32>,
+    pub max_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentBehaviorFragment {
+    pub response_cache: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -528,30 +758,26 @@ impl Config {
         }
         if let Some(p) = &frag.providers {
             if let Some(a) = &p.anthropic {
-                if let Some(u) = &a.base_url {
-                    self.providers.anthropic.base_url = u.clone();
-                }
+                apply_provider_fragment(&mut self.providers.anthropic, a);
             }
             if let Some(g) = &p.gemini {
-                if let Some(u) = &g.base_url {
-                    self.providers.gemini.base_url = u.clone();
-                }
+                apply_provider_fragment(&mut self.providers.gemini, g);
             }
             if let Some(o) = &p.openai {
-                if let Some(u) = &o.base_url {
-                    self.providers.openai.base_url = u.clone();
-                }
+                apply_provider_fragment(&mut self.providers.openai, o);
             }
             for (name, ep) in &p.custom {
-                if let Some(url) = &ep.base_url {
-                    self.providers.custom.insert(
-                        name.clone(),
-                        ProviderEndpointConfig {
-                            base_url: url.clone(),
-                            provider_type: ep.provider_type.clone(),
-                        },
-                    );
-                }
+                let entry = self
+                    .providers
+                    .custom
+                    .entry(name.clone())
+                    .or_insert_with(|| ProviderEndpointConfig {
+                        base_url: String::new(),
+                        provider_type: ep.provider_type.clone(),
+                        caching: None,
+                        explicit_ttl: None,
+                    });
+                apply_provider_fragment(entry, ep);
             }
         }
         if let Some(ttl) = &frag.cache_ttl {
@@ -572,11 +798,29 @@ impl Config {
                 self.routing.strategy = strat.clone();
             }
             if let Some(ca) = &r.cache_aware {
-                if let Some(order) = &ca.cold_tier_order {
-                    self.routing.cache_aware.cold_tier_order = order.clone();
+                if ca.cold_tier_order.is_some() {
+                    tracing::warn!(
+                        "deprecated: cold_tier_order is now warm_alternatives; run ember config migrate"
+                    );
+                }
+                if let Some(alts) = &ca.warm_alternatives {
+                    self.routing.cache_aware.warm_alternatives = alts.clone();
+                } else if let Some(order) = &ca.cold_tier_order {
+                    self.routing.cache_aware.warm_alternatives = order.clone();
                 }
                 if let Some(kw) = ca.keep_warm {
                     self.routing.cache_aware.keep_warm = kw;
+                }
+            }
+            if let Some(sa) = &r.subagent {
+                if let Some(en) = sa.enabled {
+                    self.routing.subagent.enabled = en;
+                }
+                if sa.model_override.is_some() {
+                    self.routing.subagent.model_override = sa.model_override.clone();
+                }
+                if let Some(inh) = sa.inherit_parent_cache {
+                    self.routing.subagent.inherit_parent_cache = inh;
                 }
             }
         }
@@ -618,6 +862,84 @@ impl Config {
             }
             if let Some(min) = k.min_session_tokens {
                 self.keepalive.min_session_tokens = min;
+            }
+            if let Some(warn_usd) = k.cost_warning_usd {
+                self.keepalive.cost_warning_usd = warn_usd;
+            }
+        }
+        if let Some(rc) = &frag.response_cache {
+            if let Some(en) = rc.enabled {
+                self.response_cache.enabled = en;
+            }
+            if let Some(ttl) = &rc.ttl {
+                self.response_cache.ttl = ttl.clone();
+            }
+            if let Some(mb) = rc.max_size_mb {
+                self.response_cache.max_size_mb = mb;
+            }
+            if let Some(max) = rc.max_entries {
+                self.response_cache.max_entries = max;
+            }
+            if let Some(p) = &rc.cacheable_patterns {
+                self.response_cache.cacheable_patterns = p.clone();
+            }
+            if let Some(p) = &rc.never_cache_patterns {
+                self.response_cache.never_cache_patterns = p.clone();
+            }
+            if let Some(p) = &rc.redact_patterns {
+                self.response_cache.redact_patterns = p.clone();
+            }
+        }
+        if let Some(pt) = &frag.prefix_tracker {
+            if let Some(en) = pt.enabled {
+                self.prefix_tracker.enabled = en;
+            }
+        }
+        if let Some(tl) = &frag.ttl_learning {
+            if let Some(en) = tl.enabled {
+                self.ttl_learning.enabled = en;
+            }
+            if let Some(m) = tl.min_samples_per_bucket {
+                self.ttl_learning.min_samples_per_bucket = m;
+            }
+            if let Some(i) = tl.learning_interval_seconds {
+                self.ttl_learning.learning_interval_seconds = i;
+            }
+            if let Some(a) = tl.auto_apply {
+                self.ttl_learning.auto_apply = a;
+            }
+            if let Some(r) = tl.sample_retention_days {
+                self.ttl_learning.sample_retention_days = r;
+            }
+        }
+        if let Some(pr) = &frag.prediction {
+            if let Some(en) = pr.enabled {
+                self.prediction.enabled = en;
+            }
+            if let Some(mc) = pr.min_confidence {
+                self.prediction.min_confidence = mc;
+            }
+        }
+        if let Some(pw) = &frag.prewarm {
+            if let Some(en) = pw.enabled {
+                self.prewarm.enabled = en;
+            }
+            if let Some(t) = pw.min_session_tokens {
+                self.prewarm.min_session_tokens = t;
+            }
+            if let Some(m) = pw.max_per_session {
+                self.prewarm.max_per_session = m;
+            }
+            if let Some(c) = pw.max_cost_usd {
+                self.prewarm.max_cost_usd = c;
+            }
+        }
+        if let Some(agents) = &frag.agents {
+            for (name, af) in agents {
+                let entry = self.agents.entry(name.clone()).or_default();
+                if let Some(rc) = af.response_cache {
+                    entry.response_cache = rc;
+                }
             }
         }
         if let Some(pricing) = &frag.pricing {
@@ -671,6 +993,22 @@ impl Config {
             {
                 bail!("providers.{name}.base_url must be an HTTP(S) URL without embedded credentials, query, or fragment");
             }
+            if let Some(mode) = &endpoint.caching {
+                if !matches!(mode.to_ascii_lowercase().as_str(), "implicit" | "explicit") {
+                    bail!(
+                        "providers.{name}.caching must be 'implicit' or 'explicit' (got '{mode}')"
+                    );
+                }
+            }
+            if let Some(ttl_raw) = &endpoint.explicit_ttl {
+                let dur = parse_duration(ttl_raw)
+                    .with_context(|| format!("invalid providers.{name}.explicit_ttl"))?;
+                if dur.as_secs() == 0 || dur.as_secs() > 3600 {
+                    bail!(
+                        "providers.{name}.explicit_ttl must be between 1s and 3600s (got '{ttl_raw}')"
+                    );
+                }
+            }
         }
         for pattern in &self.compaction.preserve_patterns {
             regex::Regex::new(pattern)
@@ -695,6 +1033,23 @@ impl Config {
                 .with_context(|| format!("invalid duration for cache_ttl.models.\"{pattern}\""))?;
         }
         parse_duration(&self.keepalive.window).context("keepalive.window")?;
+        if !self.keepalive.cost_warning_usd.is_finite() || self.keepalive.cost_warning_usd < 0.0 {
+            bail!(
+                "keepalive.cost_warning_usd must be finite and >= 0 (got {})",
+                self.keepalive.cost_warning_usd
+            );
+        }
+        parse_duration(&self.response_cache.ttl).context("response_cache.ttl")?;
+        for pattern in self
+            .response_cache
+            .cacheable_patterns
+            .iter()
+            .chain(&self.response_cache.never_cache_patterns)
+            .chain(&self.response_cache.redact_patterns)
+        {
+            regex::Regex::new(pattern)
+                .with_context(|| format!("invalid response_cache regex pattern {pattern:?}"))?;
+        }
         parse_duration(&self.storage.session_ttl).context("storage.session_ttl")?;
 
         if self.compaction.trigger_tokens <= self.compaction.target_tokens {
@@ -720,12 +1075,12 @@ impl Config {
             }
         }
 
-        for candidate in &self.routing.cache_aware.cold_tier_order {
+        for candidate in &self.routing.cache_aware.warm_alternatives {
             if !self.pricing.contains_key(candidate)
                 && !self.cache_ttl.models.contains_key(candidate)
             {
                 bail!(
-                    "unknown model '{candidate}' in routing.cache_aware.cold_tier_order (declare it in [pricing] or [cache_ttl.models])"
+                    "unknown model '{candidate}' in routing.cache_aware.warm_alternatives (declare it in [pricing] or [cache_ttl.models])"
                 );
             }
         }
@@ -752,17 +1107,88 @@ pub fn load_fragment(path: &Path) -> Result<ConfigFragment> {
     toml::from_str(&raw).with_context(|| format!("failed to parse TOML in {}", path.display()))
 }
 
+fn apply_provider_fragment(target: &mut ProviderEndpointConfig, frag: &ProviderEndpointFragment) {
+    if let Some(u) = &frag.base_url {
+        target.base_url = u.clone();
+    }
+    if frag.provider_type.is_some() {
+        target.provider_type = frag.provider_type.clone();
+    }
+    if frag.caching.is_some() {
+        target.caching = frag.caching.clone();
+    }
+    if frag.explicit_ttl.is_some() {
+        target.explicit_ttl = frag.explicit_ttl.clone();
+    }
+}
+
+/// Detect deprecated config keys present in raw TOML text (grace-period warnings).
+pub fn deprecated_warnings_in_toml(raw: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let frag: std::result::Result<ConfigFragment, _> = toml::from_str(raw);
+    if let Ok(frag) = frag {
+        if frag
+            .routing
+            .as_ref()
+            .and_then(|r| r.cache_aware.as_ref())
+            .and_then(|ca| ca.cold_tier_order.as_ref())
+            .is_some()
+        {
+            warnings.push(
+                "deprecated: cold_tier_order is now warm_alternatives; run ember config migrate"
+                    .to_string(),
+            );
+        }
+    }
+    warnings
+}
+
+/// Rewrite deprecated `cold_tier_order` keys to `warm_alternatives` in place,
+/// preserving comments and formatting. Returns `(updated_toml, replacements)`.
+pub fn migrate_deprecated_toml(raw: &str) -> (String, usize) {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut count = 0usize;
+    let mut in_cache_aware = false;
+    for segment in raw.split_inclusive('\n') {
+        let trimmed = segment.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with('#') {
+            in_cache_aware = trimmed == "[routing.cache_aware]";
+            out.push_str(segment);
+            continue;
+        }
+        if in_cache_aware {
+            let leading_ws_len = segment.len() - segment.trim_start().len();
+            let rest = &segment[leading_ws_len..];
+            if let Some(after) = rest.strip_prefix("cold_tier_order") {
+                if after.starts_with([' ', '\t', '=']) {
+                    out.push_str(&segment[..leading_ws_len]);
+                    out.push_str("warm_alternatives");
+                    out.push_str(after);
+                    count += 1;
+                    continue;
+                }
+            }
+        }
+        out.push_str(segment);
+    }
+    (out, count)
+}
+
 pub struct EffectiveConfig {
     pub config: Arc<Config>,
     pub ttl: crate::ttl::TtlRegistry,
+    pub response_cache_matcher: crate::response_cache::ResponseCacheMatcher,
 }
 
 impl EffectiveConfig {
     fn new(config: Config) -> Self {
         let ttl = crate::ttl::TtlRegistry::from_config(&config.cache_ttl);
+        let response_cache_matcher =
+            crate::response_cache::ResponseCacheMatcher::from_config(&config.response_cache);
         Self {
             config: Arc::new(config),
             ttl,
+            response_cache_matcher,
         }
     }
 }
