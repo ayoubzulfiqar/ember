@@ -11,7 +11,7 @@ Ember resolves configuration across 6 layers (most specific wins):
 
 See [config.example.toml](../config.example.toml) for a complete template covering:
 - `[server]`: `bind`, `admin_token` (`${EMBER_ADMIN_TOKEN}`), `proxy_token` (`${EMBER_PROXY_TOKEN}`)
-- `[providers.anthropic|gemini|openai]`: `base_url`, optional `type`, optional Gemini `caching = "implicit" | "explicit"` and `explicit_ttl = "600s"` (up to `3600s`)
+- `[providers.<name>]`: `base_url`, optional `type`, optional `api_key_env` (env var **name** only, resolved at request time), optional `headers`, optional Gemini `caching = "implicit" | "explicit"` and `explicit_ttl = "600s"` (up to `3600s`). Existing manual entries continue to work alongside manifest-discovered providers; see [docs/providers.md](providers.md).
 - `[cache_ttl]`: `enabled`, `default`, `[cache_ttl.models]` (glob patterns supported)
 - `[routing]`: `strategy = "cache_aware"` or `"pass_through"`, `warm_alternatives`, `keep_warm`, and `[routing.subagent]` (`enabled`, `model_override`, `inherit_parent_cache`)
 - `[compaction]`: `enabled`, `trigger_tokens`, `target_tokens`, `preserve_tokens`, `summary_model`, `preserve_patterns`

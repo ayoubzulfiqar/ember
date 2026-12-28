@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0 — Provider Auto-Discovery & Universal Provider Onboarding
+
+Brings symmetric universality to providers: 25 built-in manifests, env-var detection, localhost-only probing, read-only config scraping, `ember providers` CLI, and unified `ember init`.
+
+- Added provider manifest system ([src/providers/manifest.rs](src/providers/manifest.rs)) with 25 embedded manifests under `src/providers/manifests/*.toml` and user/project override precedence (`~/.ember/providers.d/`, `<project>/.ember/providers.d/`).
+- Added env-var auto-detection with primary preference and generic `*_BASE_URL` fallback, key masking, localhost-only endpoint probing (`127.0.0.1`, 1000ms timeout, no auth), and `--probe URL` override ([src/providers/detect.rs](src/providers/detect.rs)).
+- Added read-only config-file scrapers for LiteLLM, Continue, Aider, Codex CLI, Claude Code, and OpenCode ([src/providers/extractors/mod.rs](src/providers/extractors/mod.rs)); refuses to extract inline API keys.
+- Added `ember providers discover|list|register|validate|show|remove` ([src/cli/providers.rs](src/cli/providers.rs)).
+- Integrated provider discovery into `ember init` with `--no-providers`, `--no-agents`, `--probe-only`, and `--yes` ([src/cli/init.rs](src/cli/init.rs)).
+- Added request-time `api_key_env` resolution and optional manifest `headers` injection without storing secrets in config.
+- Added [docs/providers.md](docs/providers.md) and [ADR 0002](docs/adr/0002-provider-discovery.md); updated [README.md](README.md) and [docs/config.md](docs/config.md).
+
 ## v1.1.0 — Universal Project-Level Cache Layer
 
 Reframed ember around the four-step cache-fix hierarchy: **extend provider cache first → coordinate across providers second → substitute with ember's local cache third → accept the miss last**.

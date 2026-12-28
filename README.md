@@ -29,6 +29,19 @@ docker run -e EMBER_PROXY_TOKEN -p 127.0.0.1:8080:8080 ghcr.io/ayoubzulfiqar/emb
 
 Building from source requires Rust 1.95 or later. For Docker, set `EMBER_PROXY_TOKEN` before starting the container and send it in `X-Ember-Proxy-Token` on model requests.
 
+## Provider Setup
+
+**25 providers supported out of the box** — cloud (`anthropic`, `openai`, `google`, `groq`, `together`, `deepseek`, `mistral`, `cohere`, `openrouter`, `perplexity`, `fireworks`, `xai`, `cerebras`, `sambanova`, `nvidia-nim`, `novita`, `azure-openai`, `bedrock`, `vertex-ai`), local (`ollama`, `lmstudio`, `vllm`, `llamacpp`, `textgen-webui`), and `litellm-proxy` — plus any OpenAI/Anthropic/Gemini-compatible endpoint via manifest.
+
+```bash
+ember init                   # discovers providers AND configures detected agents
+ember providers discover     # env vars, localhost probes, and read-only config scraping
+ember providers list         # show configured providers and key status
+ember providers register     # add a custom provider manifest in ~/.ember/providers.d/
+```
+
+Security-first: ember stores only `api_key_env` variable names (never secret values), masks previews, probes `127.0.0.1` only, and never modifies other tools' configs. See [docs/providers.md](docs/providers.md).
+
 ## Quick Start
 
 ```bash
@@ -96,6 +109,7 @@ Cold-miss overhead: 20.4% of total spend
 - **Prefix warmth tracker & cross-agent sharing:** [docs/warmth-tracker.md](docs/warmth-tracker.md)
 - **Auto-learning TTLs:** [docs/learning.md](docs/learning.md) · **Pause prediction:** [docs/prediction.md](docs/prediction.md)
 - **Subagent awareness:** [docs/subagents.md](docs/subagents.md) · **Advisor:** [docs/advisor.md](docs/advisor.md) · **Anomalies:** [docs/anomalies.md](docs/anomalies.md)
+- **Provider auto-discovery & manifests:** [docs/providers.md](docs/providers.md)
 - **Universal agent onboarding:** [docs/agents.md](docs/agents.md)
 - **Validation & case study:** [docs/validation.md](docs/validation.md) · [docs/case-study.md](docs/case-study.md)
 - **Savings measurement:** [docs/savings.md](docs/savings.md)
