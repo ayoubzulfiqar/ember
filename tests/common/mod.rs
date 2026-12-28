@@ -55,6 +55,10 @@ impl TestServer {
             store,
             write_behind,
             keepalive,
+            gemini_cache: ember::providers::gemini::GeminiCacheRegistry::new(),
+            warmth: ember::warmth::PrefixWarmthTracker::new(),
+            predictor: ember::prediction::PausePredictor::new(),
+            subagents: ember::subagent::SubagentTracker::new(),
             client: client.clone(),
             started_at: Instant::now(),
         };

@@ -36,9 +36,10 @@ fn bench_hot_path_micro() {
     let rcfg = RoutingConfig {
         strategy: "cache_aware".into(),
         cache_aware: CacheAwareConfig {
-            cold_tier_order: vec!["gemini/hydrogen".into()],
+            warm_alternatives: vec!["gemini/hydrogen".into()],
             keep_warm: true,
         },
+        subagent: Default::default(),
     };
     let key = SessionKey::new("aaaaaaaaaaaaaaaa", "claude-code", "bbbbbbbbbbbbbbbb");
     let now = now_unix_nanos();
@@ -148,6 +149,10 @@ async fn bench_e2e_local_overhead() {
         store,
         write_behind: wb,
         keepalive: KeepaliveRegistry::new(),
+        gemini_cache: ember::providers::gemini::GeminiCacheRegistry::new(),
+        warmth: ember::warmth::PrefixWarmthTracker::new(),
+        predictor: ember::prediction::PausePredictor::new(),
+        subagents: ember::subagent::SubagentTracker::new(),
         client: client.clone(),
         started_at: Instant::now(),
     };

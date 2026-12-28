@@ -53,7 +53,7 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
     cfg.cache_ttl
         .models
         .insert("anthropic/claude-sonnet-4-5".into(), "120s".into());
-    cfg.routing.cache_aware.cold_tier_order = vec![
+    cfg.routing.cache_aware.warm_alternatives = vec![
         "gemini/hydrogen".into(),
         "anthropic/claude-haiku-test".into(),
     ];
@@ -92,9 +92,12 @@ async fn test_anthropic_non_stream_and_cold_routing_and_cost() {
         .unwrap()
         .to_string();
 
-    // Simulate a 3-minute pause on the cached session
+    // Simulate a 3-minute pause on both session and project prefix warmth tracker
     let cached = srv.state.cache.get_by_storage_id(&session_id).unwrap();
     cached.set_last_turn_at_nanos(now_unix_nanos() - Duration::from_secs(180).as_nanos() as u64);
+    srv.state
+        .warmth
+        .sweep_expired(ember::util::now_unix_ms() + 180_000);
 
     // Turn 2: cold -> switches to anthropic/claude-haiku-test
     let r2 = srv

@@ -23,9 +23,10 @@ fn test_router_cold_vs_warm_and_attribution_fixture() {
     let cfg = RoutingConfig {
         strategy: "cache_aware".into(),
         cache_aware: CacheAwareConfig {
-            cold_tier_order: vec!["gemini/hydrogen".into(), "gemini/helium".into()],
+            warm_alternatives: vec!["gemini/hydrogen".into(), "gemini/helium".into()],
             keep_warm: true,
         },
+        subagent: Default::default(),
     };
 
     let base = 10_000_000_000_000u64;
@@ -103,6 +104,8 @@ fn test_router_cold_vs_warm_and_attribution_fixture() {
             compacted: false,
             derived_from_body: false,
             accounting_status: ember::session::state::AccountingStatus::Measured,
+            response_cache_hit: false,
+            latency_ms: None,
         })
         .collect();
     store.insert_turns_batch(records).unwrap();

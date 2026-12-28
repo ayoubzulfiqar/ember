@@ -91,7 +91,7 @@ fn test_validation_rejects_bad_configs() {
         Config::from_toml_str("[compaction]\ntrigger_tokens = 1000\ntarget_tokens = 2000").is_err()
     );
     assert!(Config::from_toml_str(
-        "[routing.cache_aware]\ncold_tier_order = [\"nonexistent/model-xyz\"]"
+        "[routing.cache_aware]\nwarm_alternatives = [\"nonexistent/model-xyz\"]"
     )
     .is_err());
     assert!(Config::from_toml_str(

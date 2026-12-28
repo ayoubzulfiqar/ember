@@ -168,6 +168,8 @@ fn test_savings_snapshot_and_report_diff() {
                 compacted: false,
                 derived_from_body: false,
                 accounting_status: ember::session::state::AccountingStatus::Measured,
+                response_cache_hit: false,
+                latency_ms: None,
             },
             TurnRecord {
                 session_id: format!("{ph}:default:s1"),
@@ -189,6 +191,8 @@ fn test_savings_snapshot_and_report_diff() {
                 compacted: false,
                 derived_from_body: false,
                 accounting_status: ember::session::state::AccountingStatus::Measured,
+                response_cache_hit: false,
+                latency_ms: None,
             },
         ])
         .unwrap();
@@ -221,6 +225,8 @@ fn test_savings_snapshot_and_report_diff() {
                 compacted: false,
                 derived_from_body: false,
                 accounting_status: ember::session::state::AccountingStatus::Measured,
+                response_cache_hit: false,
+                latency_ms: None,
             },
             TurnRecord {
                 session_id: format!("{ph}:default:s1"),
@@ -242,6 +248,8 @@ fn test_savings_snapshot_and_report_diff() {
                 compacted: false,
                 derived_from_body: false,
                 accounting_status: ember::session::state::AccountingStatus::Measured,
+                response_cache_hit: false,
+                latency_ms: None,
             },
         ])
         .unwrap();
@@ -415,6 +423,10 @@ base_url = "{}/v1"
         store,
         write_behind: wb,
         keepalive: KeepaliveRegistry::new(),
+        gemini_cache: ember::providers::gemini::GeminiCacheRegistry::new(),
+        warmth: ember::warmth::PrefixWarmthTracker::new(),
+        predictor: ember::prediction::PausePredictor::new(),
+        subagents: ember::subagent::SubagentTracker::new(),
         client: client.clone(),
         started_at: Instant::now(),
     };
