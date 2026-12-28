@@ -10,6 +10,7 @@ pub mod init;
 pub mod keepalive;
 pub mod predict;
 pub mod pricing;
+pub mod providers;
 pub mod savings;
 pub mod serve;
 pub mod sessions;

@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize ember in a project and configure detected agents
+    /// Initialize ember in a project and configure detected agents and providers
     Init {
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -31,6 +31,10 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         no_agents: bool,
+        #[arg(long)]
+        no_providers: bool,
+        #[arg(long)]
+        probe_only: bool,
     },
     /// Restore agent backups and remove .ember/ from a project
     Uninstall {
@@ -123,6 +127,11 @@ enum Commands {
     Agents {
         #[command(subcommand)]
         action: AgentsAction,
+    },
+    /// Discover, list, register, validate, and manage LLM providers
+    Providers {
+        #[command(subcommand)]
+        action: ProvidersAction,
     },
     /// Inspect, override, and suggest prompt-cache TTLs
     Ttl {
@@ -325,6 +334,65 @@ enum AgentsAction {
 }
 
 #[derive(Subcommand)]
+enum ProvidersAction {
+    /// Discover providers from env vars, localhost endpoints, and other tools' configs
+    Discover {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        auto_add: bool,
+        #[arg(long)]
+        probe: Option<String>,
+        #[arg(long)]
+        no_probe: bool,
+        #[arg(long)]
+        no_scrape: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// List configured providers and key status
+    List {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register a custom provider manifest in ~/.ember/providers.d/
+    Register {
+        name: Option<String>,
+        #[arg(long)]
+        from_manifest: Option<PathBuf>,
+        #[arg(long)]
+        from_template: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Validate configured providers against manifests and env vars
+    Validate {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        reachability: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Remove a provider from global config (keeps user manifests)
+    Remove {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Show details for a single provider
+    Show {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum TtlAction {
     List {
         #[arg(long, default_value = ".")]
@@ -462,7 +530,21 @@ async fn main() -> Result<()> {
             yes,
             dry_run,
             no_agents,
-        } => cli::init::run(&project, yes, dry_run, no_agents),
+            no_providers,
+            probe_only,
+        } => {
+            cli::init::run(
+                &project,
+                cli::init::InitOptions {
+                    yes,
+                    dry_run,
+                    no_agents,
+                    no_providers,
+                    probe_only,
+                },
+            )
+            .await
+        }
         Commands::Uninstall {
             project,
             yes,
@@ -594,6 +676,50 @@ async fn main() -> Result<()> {
             AgentsAction::Discover => cli::agents::discover(),
             AgentsAction::Enable { name, project } => cli::agents::enable(&name, &project),
             AgentsAction::Disable { name, project } => cli::agents::disable(&name, &project),
+        },
+        Commands::Providers { action } => match action {
+            ProvidersAction::Discover {
+                yes,
+                auto_add,
+                probe,
+                no_probe,
+                no_scrape,
+                config,
+            } => {
+                cli::providers::discover(cli::providers::DiscoverOptions {
+                    yes,
+                    auto_add,
+                    probe_url: probe,
+                    no_probe,
+                    no_scrape,
+                    probe_only: false,
+                    config_path: config,
+                })
+                .await
+            }
+            ProvidersAction::List { config, json } => cli::providers::list(config.as_deref(), json),
+            ProvidersAction::Register {
+                name,
+                from_manifest,
+                from_template,
+                config,
+            } => cli::providers::register(
+                name.as_deref(),
+                from_manifest.as_deref(),
+                from_template.as_deref(),
+                config.as_deref(),
+            ),
+            ProvidersAction::Validate {
+                name,
+                reachability,
+                config,
+            } => cli::providers::validate(name.as_deref(), reachability, config.as_deref()).await,
+            ProvidersAction::Remove { name, yes, config } => {
+                cli::providers::remove(&name, yes, config.as_deref())
+            }
+            ProvidersAction::Show { name, config } => {
+                cli::providers::show(&name, config.as_deref())
+            }
         },
         Commands::Ttl { action } => match action {
             TtlAction::List { project } => cli::ttl::list(&project),
