@@ -1,10 +1,14 @@
+pub mod advise;
 pub mod agents;
+pub mod anomalies;
+pub mod cache;
 pub mod capture;
 pub mod config;
 pub mod costs;
 pub mod doctor;
 pub mod init;
 pub mod keepalive;
+pub mod predict;
 pub mod pricing;
 pub mod savings;
 pub mod serve;

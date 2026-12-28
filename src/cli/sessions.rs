@@ -111,5 +111,20 @@ pub fn cost(id: &str) -> Result<()> {
         "  Tokens: fresh={} cache_read={} cache_create={} output={}",
         c.input_tokens, c.cache_read_tokens, c.cache_create_tokens, c.output_tokens
     );
+    if let Ok(Some(breakdown)) = crate::subagent::query_subagent_cost_breakdown(&store, id) {
+        if !breakdown.subagents.is_empty() {
+            println!("\nSubagents ({}):", breakdown.subagents.len());
+            for sub in &breakdown.subagents {
+                println!(
+                    "  {} | agent={} | depth={} | turns={} | ${:.4}",
+                    sub.id, sub.agent, sub.depth, sub.turns, sub.cost_usd
+                );
+            }
+            println!(
+                "  Combined (self + subagents): ${:.4} (self ${:.4}, subagents ${:.4})",
+                breakdown.combined_cost_usd, breakdown.self_cost_usd, breakdown.subagent_cost_usd
+            );
+        }
+    }
     Ok(())
 }

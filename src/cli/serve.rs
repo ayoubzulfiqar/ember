@@ -39,6 +39,11 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
 
     let (write_behind, mut wb_handle) = WriteBehind::spawn(store.clone(), cfg.storage.durable);
     let keepalive = KeepaliveRegistry::new();
+    let gemini_cache = crate::providers::gemini::GeminiCacheRegistry::new();
+    let warmth = crate::warmth::PrefixWarmthTracker::new();
+    let _ = warmth.preload(&store, crate::util::now_unix_ms());
+    let predictor = crate::prediction::PausePredictor::new();
+    let subagents = crate::subagent::SubagentTracker::new();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -47,13 +52,50 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
 
     let _watcher = watch::start_watcher(Arc::clone(&config_store), vec![config_store.path()]);
 
-    // Background session TTL sweep task (every 60s).
+    // Background session TTL + Gemini explicit cache + response cache + prefix warmth sweep (every 60s).
     let sweep_cache = cache.clone();
+    let sweep_gemini = gemini_cache.clone();
+    let sweep_warmth = warmth.clone();
+    let sweep_store = store.clone();
+    let sweep_client = client.clone();
     let sweep_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            sweep_cache.sweep(now_unix_nanos());
+            let now = now_unix_nanos();
+            let now_ms = (now / 1_000_000) as i64;
+            sweep_cache.sweep(now);
+            sweep_warmth.sweep_expired(now_ms);
+            sweep_gemini.cleanup_expired(&sweep_client, now).await;
+            let st = sweep_store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::response_cache::sweep_expired(&st, now_ms);
+            })
+            .await;
+        }
+    });
+
+    // Background TTL learning + anomaly detection (every 5 minutes).
+    let bg_store = store.clone();
+    let bg_cfg = Arc::clone(&config_store);
+    let bg_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.tick().await; // skip immediate first tick on cold start
+        loop {
+            interval.tick().await;
+            let st = bg_store.clone();
+            let cfg_snap = bg_cfg.load();
+            let now_ms = crate::util::now_unix_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::ttl_learning::run_learning_cycle(
+                    &st,
+                    &cfg_snap.ttl_learning,
+                    None,
+                    now_ms,
+                );
+                let _ = crate::anomalies::detect_and_store(&st, now_ms);
+            })
+            .await;
         }
     });
 
@@ -63,6 +105,10 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
         store,
         write_behind: write_behind.clone(),
         keepalive: keepalive.clone(),
+        gemini_cache,
+        warmth,
+        predictor,
+        subagents,
         client,
         started_at: started,
     };
@@ -108,6 +154,7 @@ pub async fn run_serve(bind: Option<String>, config_path: Option<PathBuf>) -> Re
 
     keepalive.cancel_all();
     sweep_task.abort();
+    bg_task.abort();
     if tokio::time::timeout(Duration::from_secs(5), async {
         write_behind.shutdown().await?;
         (&mut wb_handle).await?;

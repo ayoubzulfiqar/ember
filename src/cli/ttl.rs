@@ -99,3 +99,100 @@ pub fn suggest(project: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn learn(project: Option<&Path>) -> Result<()> {
+    let cfg = Config::load(None)?;
+    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
+    let hash_filter = project.map(|p| {
+        let abs = canonicalize_project_path(p);
+        project_hash(&abs.to_string_lossy())
+    });
+    let learned = crate::ttl_learning::run_learning_cycle(
+        &store,
+        &cfg.ttl_learning,
+        hash_filter.as_deref(),
+        now_unix_ms(),
+    )?;
+    if learned.is_empty() {
+        println!("No models had sufficient turn history for TTL learning.");
+        return Ok(());
+    }
+    println!("Learned {} model TTL(s):", learned.len());
+    for l in learned {
+        println!(
+            "  {:<28} ttl={}s  confidence={:.2}  samples={}  hit_at={:.0}%  hit_above={:.0}%",
+            l.model,
+            l.learned_ttl_seconds,
+            l.confidence,
+            l.sample_count,
+            l.hit_rate_at_ttl * 100.0,
+            l.hit_rate_above_ttl * 100.0
+        );
+    }
+    Ok(())
+}
+
+pub fn show_learned(project: Option<&Path>, json_out: bool) -> Result<()> {
+    let cfg = Config::load(None)?;
+    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
+    let hash_filter = project.map(|p| {
+        let abs = canonicalize_project_path(p);
+        project_hash(&abs.to_string_lossy())
+    });
+    let rows = crate::ttl_learning::list_learned_ttls(&store, hash_filter.as_deref())?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No learned TTLs recorded yet. Run `ember ttl learn`.");
+        return Ok(());
+    }
+    println!(
+        "{:<16} {:<28} {:>6} {:>6} {:>8}",
+        "Project", "Model", "TTL", "Conf", "Samples"
+    );
+    for l in rows {
+        println!(
+            "{:<16} {:<28} {:>5}s {:>6.2} {:>8}",
+            &l.project_hash[..l.project_hash.len().min(12)],
+            l.model,
+            l.learned_ttl_seconds,
+            l.confidence,
+            l.sample_count
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_learned(project: &Path) -> Result<()> {
+    let abs = canonicalize_project_path(project);
+    let hash = project_hash(&abs.to_string_lossy());
+    let cfg = Config::load(None)?;
+    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
+    let rows = crate::ttl_learning::list_learned_ttls(&store, Some(&hash))?;
+    let mut applied = 0usize;
+    for l in rows {
+        if l.confidence >= 0.7 && l.learned_ttl_seconds > 0 {
+            let dur = format!("{}s", l.learned_ttl_seconds);
+            set(&l.model, &dur, &abs)?;
+            applied += 1;
+        }
+    }
+    if applied == 0 {
+        println!("No high-confidence (>= 0.70) learned TTLs available to apply.");
+    }
+    Ok(())
+}
+
+pub fn forget(model: &str, project: Option<&Path>) -> Result<()> {
+    let cfg = Config::load(None)?;
+    let store = SqliteStore::new(&cfg.storage.resolved_path())?;
+    let hash_filter = project.map(|p| {
+        let abs = canonicalize_project_path(p);
+        project_hash(&abs.to_string_lossy())
+    });
+    let deleted = crate::ttl_learning::forget_model(&store, hash_filter.as_deref(), model)?;
+    println!("Removed {deleted} learned TTL entry/entries for {model}.");
+    Ok(())
+}

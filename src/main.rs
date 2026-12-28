@@ -139,6 +139,30 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Inspect and manage provider and local response caches
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+    /// Generate actionable cost and cache optimization advice
+    Advise {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        apply_high: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect detected cache, cost, latency, and error anomalies
+    Anomalies {
+        #[command(subcommand)]
+        action: AnomaliesAction,
+    },
+    /// Inspect statistical pause predictions
+    Predict {
+        #[command(subcommand)]
+        action: PredictAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -316,6 +340,58 @@ enum TtlAction {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
+    /// Run passive TTL learning over recorded turns
+    Learn {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Show empirically learned TTLs
+    ShowLearned {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply high-confidence learned TTLs to project config
+    ApplyLearned {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Remove learned TTL data for a model
+    Forget {
+        model: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnomaliesAction {
+    List {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        id: i64,
+    },
+    Clear {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PredictAction {
+    Status {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -332,6 +408,38 @@ enum ConfigAction {
     Show {
         #[arg(long, default_value = ".")]
         project: PathBuf,
+    },
+    /// Migrate deprecated config keys (e.g. cold_tier_order -> warm_alternatives)
+    Migrate {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Show unified provider cache warmth and ember response cache status
+    Status {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear ember's response cache for a project
+    Clear {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Inspect cached prefixes and response cache entries for a project
+    Inspect {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -495,6 +603,12 @@ async fn main() -> Result<()> {
                 project,
             } => cli::ttl::set(&model, &duration, &project),
             TtlAction::Suggest { project } => cli::ttl::suggest(&project),
+            TtlAction::Learn { project } => cli::ttl::learn(project.as_deref()),
+            TtlAction::ShowLearned { project, json } => {
+                cli::ttl::show_learned(project.as_deref(), json)
+            }
+            TtlAction::ApplyLearned { project } => cli::ttl::apply_learned(&project),
+            TtlAction::Forget { model, project } => cli::ttl::forget(&model, project.as_deref()),
         },
         Commands::Keepalive { action } => match action {
             KeepaliveAction::Status => cli::keepalive::status().await,
@@ -502,6 +616,33 @@ async fn main() -> Result<()> {
         Commands::Config { action } => match action {
             ConfigAction::Validate { config } => cli::config::validate(config.as_deref()),
             ConfigAction::Show { project } => cli::config::show(&project),
+            ConfigAction::Migrate { project, config } => {
+                cli::config::migrate(&project, config.as_deref())
+            }
+        },
+        Commands::Cache { action } => match action {
+            CacheAction::Status { project, json } => cli::cache::status(project.as_deref(), json),
+            CacheAction::Clear { project, all } => cli::cache::clear(&project, all),
+            CacheAction::Inspect { project, json } => cli::cache::inspect(&project, json),
+        },
+        Commands::Advise {
+            project,
+            apply_high,
+            json,
+        } => cli::advise::run(&project, apply_high, json),
+        Commands::Anomalies { action } => match action {
+            AnomaliesAction::List {
+                project,
+                limit,
+                json,
+            } => cli::anomalies::list(project.as_deref(), limit, json),
+            AnomaliesAction::Show { id } => cli::anomalies::show(id),
+            AnomaliesAction::Clear { project } => cli::anomalies::clear(project.as_deref()),
+        },
+        Commands::Predict { action } => match action {
+            PredictAction::Status { project, json } => {
+                cli::predict::status(project.as_deref(), json)
+            }
         },
     }
 }
