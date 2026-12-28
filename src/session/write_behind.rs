@@ -1,5 +1,6 @@
 use crate::session::state::{CompactionRecord, KeepaliveRecord, SessionSnapshot, TurnRecord};
 use crate::session::store::SqliteStore;
+use crate::warmth::WarmthEntry;
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -16,6 +17,7 @@ pub enum StoreWrite {
     InsertTurn(TurnRecord),
     InsertCompaction(CompactionRecord),
     InsertKeepalive(KeepaliveRecord),
+    UpsertPrefixWarmth(WarmthEntry),
 }
 
 enum Command {

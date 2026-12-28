@@ -286,6 +286,10 @@ pub struct TurnRecord {
     pub derived_from_body: bool,
     #[serde(default)]
     pub accounting_status: AccountingStatus,
+    #[serde(default)]
+    pub response_cache_hit: bool,
+    #[serde(default)]
+    pub latency_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

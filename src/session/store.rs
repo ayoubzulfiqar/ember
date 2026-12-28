@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const MIGRATION_001: &str = include_str!("../../migrations/001_init.sql");
+const MIGRATION_002: &str = include_str!("../../migrations/002_v1_1_0.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PauseBucketRow {
@@ -139,8 +140,10 @@ impl SqliteStore {
             .context("failed to acquire SQLite connection")?;
         conn.execute_batch(MIGRATION_001)
             .context("failed to run migration 001_init.sql")?;
+        conn.execute_batch(MIGRATION_002)
+            .context("failed to run migration 002_v1_1_0.sql")?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let columns = tx
+        let turn_columns = tx
             .prepare("PRAGMA table_info(turns)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -153,8 +156,38 @@ impl SqliteStore {
                 "accounting_status",
                 "ALTER TABLE turns ADD COLUMN accounting_status TEXT NOT NULL DEFAULT 'legacy';",
             ),
+            (
+                "response_cache_hit",
+                "ALTER TABLE turns ADD COLUMN response_cache_hit INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "latency_ms",
+                "ALTER TABLE turns ADD COLUMN latency_ms INTEGER;",
+            ),
         ] {
-            if !columns.iter().any(|column| column == name) {
+            if !turn_columns.iter().any(|column| column == name) {
+                tx.execute_batch(migration)?;
+            }
+        }
+        let session_columns = tx
+            .prepare("PRAGMA table_info(sessions)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (name, migration) in [
+            (
+                "parent_session_id",
+                "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;",
+            ),
+            (
+                "is_subagent",
+                "ALTER TABLE sessions ADD COLUMN is_subagent INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "subagent_depth",
+                "ALTER TABLE sessions ADD COLUMN subagent_depth INTEGER NOT NULL DEFAULT 0;",
+            ),
+        ] {
+            if !session_columns.iter().any(|column| column == name) {
                 tx.execute_batch(migration)?;
             }
         }
@@ -231,8 +264,9 @@ impl SqliteStore {
                             session_id, project_hash, agent, ts, model_requested, model_used,
                             provider, pause_seconds, input_tokens, cache_read_tokens,
                             cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
-                            route_decision, cache_prediction, compacted, derived_from_body, accounting_status
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                            route_decision, cache_prediction, compacted, derived_from_body,
+                            accounting_status, response_cache_hit, latency_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                         params![
                             t.session_id,
                             t.project_hash,
@@ -253,6 +287,8 @@ impl SqliteStore {
                             if t.compacted { 1i64 } else { 0i64 },
                             if t.derived_from_body { 1i64 } else { 0i64 },
                             t.accounting_status.as_str(),
+                            if t.response_cache_hit { 1i64 } else { 0i64 },
+                            t.latency_ms,
                         ],
                     )?;
                 }
@@ -268,6 +304,38 @@ impl SqliteStore {
                         "INSERT INTO keepalives (session_id, ts, model, cost_usd, hit)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![k.session_id, k.ts, k.model, k.cost_usd, k.hit],
+                    )?;
+                }
+                StoreWrite::UpsertPrefixWarmth(entry) => {
+                    tx.execute(
+                        "INSERT INTO prefixes (id, project_hash, tokens, created_at, last_used_at, use_count)
+                         VALUES (?1, ?2, ?3, ?4, ?4, 1)
+                         ON CONFLICT(id) DO UPDATE SET
+                           tokens = CASE WHEN excluded.tokens > prefixes.tokens THEN excluded.tokens ELSE prefixes.tokens END,
+                           last_used_at = MAX(prefixes.last_used_at, excluded.last_used_at),
+                           use_count = prefixes.use_count + 1",
+                        params![
+                            entry.prefix_id,
+                            entry.project_hash,
+                            entry.tokens as i64,
+                            entry.last_warmed_ms
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO prefix_warmth (prefix_id, provider, model, warm_until, last_warmed_at, source)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(prefix_id, provider, model) DO UPDATE SET
+                           warm_until = MAX(prefix_warmth.warm_until, excluded.warm_until),
+                           last_warmed_at = excluded.last_warmed_at,
+                           source = excluded.source",
+                        params![
+                            entry.prefix_id,
+                            entry.provider,
+                            entry.model,
+                            entry.warm_until_ms,
+                            entry.last_warmed_ms,
+                            entry.source
+                        ],
                     )?;
                 }
             }
@@ -449,7 +517,8 @@ impl SqliteStore {
             "SELECT session_id, project_hash, agent, ts, model_requested, model_used,
                     provider, pause_seconds, input_tokens, cache_read_tokens,
                     cache_create_tokens, output_tokens, cost_usd, cold_miss_usd,
-                    route_decision, cache_prediction, compacted, COALESCE(derived_from_body, 0), accounting_status
+                    route_decision, cache_prediction, compacted, COALESCE(derived_from_body, 0),
+                    accounting_status, COALESCE(response_cache_hit, 0), latency_ms
              FROM turns
              WHERE session_id = ?1
              ORDER BY ts DESC
@@ -477,6 +546,8 @@ impl SqliteStore {
                     compacted: r.get::<_, i64>(16)? != 0,
                     derived_from_body: r.get::<_, i64>(17)? != 0,
                     accounting_status: AccountingStatus::from_str(&r.get::<_, String>(18)?),
+                    response_cache_hit: r.get::<_, i64>(19)? != 0,
+                    latency_ms: r.get(20)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1012,6 +1083,229 @@ impl SqliteStore {
             last_turn_agent: None,
         })
     }
+
+    // ---- v1.1.0 Response Cache & Prefix Warmth helpers ----
+
+    pub fn query_response_cache_stats(
+        &self,
+        project_hash: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ResponseCacheStats> {
+        let conn = self.pool.get()?;
+        let (entries, total_bytes, total_hits): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(response_bytes), 0), COALESCE(SUM(hit_count), 0)
+             FROM response_cache
+             WHERE (?1 IS NULL OR project_hash = ?1) AND expires_at > ?2",
+            params![project_hash, now_ms],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let miss_turns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM turns
+             WHERE (?1 IS NULL OR project_hash = ?1) AND COALESCE(response_cache_hit, 0) = 0",
+            params![project_hash],
+            |r| r.get(0),
+        )?;
+        let hit_turns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM turns
+             WHERE (?1 IS NULL OR project_hash = ?1) AND COALESCE(response_cache_hit, 0) = 1",
+            params![project_hash],
+            |r| r.get(0),
+        )?;
+        let hit_rate = if hit_turns + miss_turns > 0 {
+            hit_turns as f64 / (hit_turns + miss_turns) as f64
+        } else {
+            0.0
+        };
+        Ok(ResponseCacheStats {
+            entries,
+            total_bytes,
+            total_hits,
+            hit_rate,
+        })
+    }
+
+    pub fn list_response_cache_entries(
+        &self,
+        project_hash: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ResponseCacheEntryMeta>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_hash, prompt_hash, provider, model, response_bytes,
+                    streaming_collapsed, created_at, expires_at, last_hit_at, hit_count
+             FROM response_cache
+             WHERE project_hash = ?1
+             ORDER BY COALESCE(last_hit_at, created_at) DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, limit, offset], |r| {
+                Ok(ResponseCacheEntryMeta {
+                    id: r.get(0)?,
+                    project_hash: r.get(1)?,
+                    prompt_hash: r.get(2)?,
+                    provider: r.get(3)?,
+                    model: r.get(4)?,
+                    response_bytes: r.get(5)?,
+                    streaming_collapsed: r.get::<_, i64>(6)? != 0,
+                    created_at: r.get(7)?,
+                    expires_at: r.get(8)?,
+                    last_hit_at: r.get(9)?,
+                    hit_count: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_response_cache(&self, project_hash: &str) -> Result<usize> {
+        let conn = self.pool.get()?;
+        let deleted = conn.execute(
+            "DELETE FROM response_cache WHERE project_hash = ?1",
+            params![project_hash],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn delete_response_cache_entry(&self, project_hash: &str, id: i64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let deleted = conn.execute(
+            "DELETE FROM response_cache WHERE project_hash = ?1 AND id = ?2",
+            params![project_hash, id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_prefix_warmth(&self, project_hash: &str) -> Result<usize> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM prefix_warmth WHERE prefix_id IN (SELECT id FROM prefixes WHERE project_hash = ?1)",
+            params![project_hash],
+        )?;
+        tx.execute(
+            "DELETE FROM prefixes WHERE project_hash = ?1",
+            params![project_hash],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn query_prefix_warmth_summary(
+        &self,
+        project_hash: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Vec<PrefixWarmthSummaryRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT w.provider, w.model,
+                    SUM(CASE WHEN w.warm_until > ?2 THEN 1 ELSE 0 END) AS warm_count,
+                    COUNT(*) AS total_count
+             FROM prefix_warmth w
+             JOIN prefixes p ON p.id = w.prefix_id
+             WHERE (?1 IS NULL OR p.project_hash = ?1)
+             GROUP BY w.provider, w.model
+             ORDER BY warm_count DESC, w.provider, w.model",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, now_ms], |r| {
+                Ok(PrefixWarmthSummaryRow {
+                    provider: r.get(0)?,
+                    model: r.get(1)?,
+                    warm_count: r.get(2)?,
+                    total_count: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_project_prefix_warmth(
+        &self,
+        project_hash: &str,
+        now_ms: i64,
+    ) -> Result<Vec<PrefixWarmthRow>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT w.prefix_id, p.project_hash, p.tokens, p.use_count,
+                    w.provider, w.model, w.warm_until, w.last_warmed_at, w.source
+             FROM prefix_warmth w
+             JOIN prefixes p ON p.id = w.prefix_id
+             WHERE p.project_hash = ?1 AND w.warm_until > ?2
+             ORDER BY w.warm_until DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_hash, now_ms], |r| {
+                Ok(PrefixWarmthRow {
+                    prefix_id: r.get(0)?,
+                    project_hash: r.get(1)?,
+                    tokens: r.get(2)?,
+                    use_count: r.get(3)?,
+                    provider: r.get(4)?,
+                    model: r.get(5)?,
+                    warm_until: r.get(6)?,
+                    last_warmed_at: r.get(7)?,
+                    source: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn query_keepalive_cost_since(&self, session_id: &str, since_ms: i64) -> Result<f64> {
+        let conn = self.pool.get()?;
+        let total: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM keepalives WHERE session_id = ?1 AND ts >= ?2",
+            params![session_id, since_ms],
+            |r| r.get(0),
+        )?;
+        Ok(total)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResponseCacheStats {
+    pub entries: i64,
+    pub total_bytes: i64,
+    pub total_hits: i64,
+    pub hit_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseCacheEntryMeta {
+    pub id: i64,
+    pub project_hash: String,
+    pub prompt_hash: String,
+    pub provider: String,
+    pub model: String,
+    pub response_bytes: i64,
+    pub streaming_collapsed: bool,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_hit_at: Option<i64>,
+    pub hit_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefixWarmthSummaryRow {
+    pub provider: String,
+    pub model: String,
+    pub warm_count: i64,
+    pub total_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefixWarmthRow {
+    pub prefix_id: String,
+    pub project_hash: String,
+    pub tokens: i64,
+    pub use_count: i64,
+    pub provider: String,
+    pub model: String,
+    pub warm_until: i64,
+    pub last_warmed_at: i64,
+    pub source: String,
 }
 
 fn query_provider_window(
