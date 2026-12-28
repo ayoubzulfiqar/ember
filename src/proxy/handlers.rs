@@ -1385,9 +1385,40 @@ async fn handle_tracked_post(
     } else {
         None
     };
-    // 10. Forward request verbatim headers (never log secrets)
+    // 10. Forward request verbatim headers (never log secrets).
+    // If client omitted auth and provider has api_key_env configured, resolve from env at request time.
     let mut req = state.client.post(&url);
     req = copy_passthrough_headers(req, &headers);
+    if let Some(ep) = cfg.providers.get(&selected.id) {
+        let has_auth = headers.contains_key("authorization")
+            || headers.contains_key("x-api-key")
+            || headers.contains_key("x-goog-api-key");
+        if !has_auth
+            && ep
+                .api_key_env
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            match ep.resolve_api_key() {
+                Ok(Some(secret)) => {
+                    req = match provider.name() {
+                        "anthropic" => req.header("x-api-key", secret),
+                        "gemini" => req.header("x-goog-api-key", secret),
+                        _ => req.bearer_auth(secret),
+                    };
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(ProxyError::BadRequest(err.to_string()));
+                }
+            }
+        }
+        for (hk, hv) in &ep.headers {
+            if !headers.contains_key(hk.as_str()) {
+                req = req.header(hk.as_str(), hv.as_str());
+            }
+        }
+    }
     let upstream = req.body(outbound_body).send().await?;
     let status = upstream.status();
     let upstream_headers = upstream.headers().clone();

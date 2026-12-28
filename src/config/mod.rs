@@ -186,18 +186,24 @@ impl Default for ProvidersConfig {
                 provider_type: Some("anthropic".to_string()),
                 caching: None,
                 explicit_ttl: None,
+                api_key_env: None,
+                headers: BTreeMap::new(),
             },
             gemini: ProviderEndpointConfig {
                 base_url: "https://generativelanguage.googleapis.com".to_string(),
                 provider_type: Some("gemini".to_string()),
                 caching: None,
                 explicit_ttl: None,
+                api_key_env: None,
+                headers: BTreeMap::new(),
             },
             openai: ProviderEndpointConfig {
                 base_url: "https://api.openai.com/v1".to_string(),
                 provider_type: Some("openai".to_string()),
                 caching: None,
                 explicit_ttl: None,
+                api_key_env: None,
+                headers: BTreeMap::new(),
             },
             custom: BTreeMap::new(),
         }
@@ -240,6 +246,12 @@ pub struct ProviderEndpointConfig {
     /// Explicit cache TTL (e.g. `"600s"`, up to `"3600s"` per Gemini docs).
     #[serde(default)]
     pub explicit_ttl: Option<String>,
+    /// Name of the environment variable holding this provider's API key (never the value).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Optional default headers to inject when absent on the incoming request.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ProviderEndpointConfig {
@@ -261,6 +273,23 @@ impl ProviderEndpointConfig {
     pub fn explicit_ttl_duration(&self) -> Result<Duration> {
         let raw = self.explicit_ttl.as_deref().unwrap_or("600s");
         parse_duration(raw)
+    }
+
+    /// Resolve the API key from the configured env var at request time.
+    /// Never stores secrets in config; returns an error if `api_key_env` is non-empty and unset.
+    pub fn resolve_api_key(&self) -> Result<Option<String>> {
+        let Some(name) = self
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        match std::env::var(name) {
+            Ok(val) if !val.is_empty() => Ok(Some(val)),
+            _ => bail!("provider api_key_env '{name}' is not set in environment"),
+        }
     }
 }
 
@@ -597,6 +626,8 @@ pub struct ProviderEndpointFragment {
     pub provider_type: Option<String>,
     pub caching: Option<String>,
     pub explicit_ttl: Option<String>,
+    pub api_key_env: Option<String>,
+    pub headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -776,6 +807,8 @@ impl Config {
                         provider_type: ep.provider_type.clone(),
                         caching: None,
                         explicit_ttl: None,
+                        api_key_env: None,
+                        headers: BTreeMap::new(),
                     });
                 apply_provider_fragment(entry, ep);
             }
@@ -1009,6 +1042,11 @@ impl Config {
                     );
                 }
             }
+            if let Some(env_name) = &endpoint.api_key_env {
+                if !env_name.trim().is_empty() {
+                    crate::providers::manifest::warn_missing_env_var(&name, env_name);
+                }
+            }
         }
         for pattern in &self.compaction.preserve_patterns {
             regex::Regex::new(pattern)
@@ -1119,6 +1157,12 @@ fn apply_provider_fragment(target: &mut ProviderEndpointConfig, frag: &ProviderE
     }
     if frag.explicit_ttl.is_some() {
         target.explicit_ttl = frag.explicit_ttl.clone();
+    }
+    if frag.api_key_env.is_some() {
+        target.api_key_env = frag.api_key_env.clone();
+    }
+    if let Some(headers) = &frag.headers {
+        target.headers.extend(headers.clone());
     }
 }
 
