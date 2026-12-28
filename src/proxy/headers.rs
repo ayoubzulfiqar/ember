@@ -16,6 +16,9 @@ pub const X_EMBER_NO_ROUTE: &str = "x-ember-no-route";
 pub const X_EMBER_NO_KEEPALIVE: &str = "x-ember-no-keepalive";
 pub const X_EMBER_COST_USD: &str = "x-ember-cost-usd";
 pub const X_EMBER_COLD_MISS_USD: &str = "x-ember-cold-miss-usd";
+pub const X_EMBER_RESPONSE_CACHE: &str = "x-ember-response-cache";
+pub const X_EMBER_NEXT_PAUSE_PREDICTION: &str = "x-ember-next-pause-prediction";
+pub const X_EMBER_PARENT_SESSION: &str = "x-ember-parent-session";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CombinedEmberConfig {

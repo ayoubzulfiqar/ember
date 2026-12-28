@@ -13,6 +13,7 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 struct Observer {
     usage: Option<Usage>,
+    assembled_text: Option<String>,
     line: Vec<u8>,
     event: Vec<u8>,
     data: Vec<u8>,
@@ -27,7 +28,8 @@ struct Observer {
 
 impl Observer {
     fn observe(&mut self, mut chunk: &[u8], provider: &dyn Provider) {
-        if self.line.is_empty()
+        if self.assembled_text.is_none()
+            && self.line.is_empty()
             && !self.has_data_field
             && self.event.is_empty()
             && !self.skip_event
@@ -117,7 +119,8 @@ impl Observer {
         if matches!(event, "error" | "response.failed" | "response.incomplete") {
             self.failed = true;
         }
-        if !((!event.is_empty() && provider.usage_event_names().contains(&event))
+        if !(self.assembled_text.is_some()
+            || (!event.is_empty() && provider.usage_event_names().contains(&event))
             || data.contains("usage")
             || data.contains("\"error\"")
             || [
@@ -140,7 +143,52 @@ impl Observer {
             if let Some(partial) = provider.parse_usage(&json) {
                 merge(self.usage.get_or_insert_with(Usage::default), partial);
             }
+            if let Some(acc) = &mut self.assembled_text {
+                if acc.len() < MAX_CAPTURE_BYTES {
+                    if let Some(delta) = extract_sse_text_delta(provider.name(), &json) {
+                        let remaining = MAX_CAPTURE_BYTES - acc.len();
+                        if delta.len() <= remaining {
+                            acc.push_str(delta);
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+fn extract_sse_text_delta<'a>(provider_name: &str, v: &'a serde_json::Value) -> Option<&'a str> {
+    match provider_name {
+        "anthropic" => v
+            .get("delta")
+            .and_then(|d| d.get("text"))
+            .and_then(serde_json::Value::as_str),
+        "gemini" => v
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|p| p.first())
+            .and_then(|p| p.get("text"))
+            .and_then(serde_json::Value::as_str),
+        _ => v
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                if v.get("type").and_then(serde_json::Value::as_str)
+                    == Some("response.output_text.delta")
+                {
+                    v.get("delta").and_then(serde_json::Value::as_str)
+                } else {
+                    None
+                }
+            }),
     }
 }
 
@@ -149,6 +197,7 @@ fn strip_optional_space(bytes: &[u8]) -> &[u8] {
 }
 
 /// Forward provider bytes with backpressure from the HTTP response body.
+#[cfg(test)]
 pub(crate) fn relay<F>(
     upstream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     provider: Arc<dyn Provider>,
@@ -158,9 +207,32 @@ pub(crate) fn relay<F>(
 where
     F: Future<Output = io::Result<()>> + Send,
 {
+    relay_with_text(
+        upstream,
+        provider,
+        capture,
+        false,
+        move |usage, captured, _| on_complete(usage, captured),
+    )
+}
+
+/// Forward provider bytes and optionally assemble streamed text deltas for response caching.
+pub(crate) fn relay_with_text<F>(
+    upstream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    provider: Arc<dyn Provider>,
+    capture: bool,
+    assemble_text: bool,
+    on_complete: impl FnOnce(Option<Usage>, Option<Vec<u8>>, Option<String>) -> F + Send + 'static,
+) -> impl Stream<Item = io::Result<Bytes>> + Send
+where
+    F: Future<Output = io::Result<()>> + Send,
+{
     async_stream::try_stream! {
         let mut completion = Completion::default();
         let mut observer = Observer::default();
+        if assemble_text {
+            observer.assembled_text = Some(String::new());
+        }
         let mut captured = capture.then(Vec::new);
         let mut on_complete = Some(on_complete);
         let mut upstream = std::pin::pin!(upstream);
@@ -182,7 +254,7 @@ where
             }
             if observer.complete && !observer.failed {
                 if let Some(finish) = on_complete.take() {
-                    finish(observer.usage, captured.take()).await?;
+                    finish(observer.usage, captured.take(), observer.assembled_text.take()).await?;
                     completion.mark("completed");
                 }
             }
@@ -192,7 +264,7 @@ where
             if observer.failed {
                 completion.mark("provider reported a stream error");
             } else if provider.name() == "gemini" && observer.saw_data {
-                finish(observer.usage, captured).await?;
+                finish(observer.usage, captured, observer.assembled_text.take()).await?;
                 completion.mark("completed");
             } else {
                 completion.mark("upstream ended before completion");

@@ -61,6 +61,38 @@ pub fn build_with_proxy_auth(state: AppState, require_proxy_token: bool) -> Rout
             "/_ember/projects/:hash/costs/attribution",
             get(handlers::mgmt_attribution),
         )
+        .route(
+            "/_ember/projects/:hash/response-cache/stats",
+            get(handlers::mgmt_response_cache_stats),
+        )
+        .route(
+            "/_ember/projects/:hash/response-cache/entries",
+            get(handlers::mgmt_response_cache_entries),
+        )
+        .route(
+            "/_ember/projects/:hash/response-cache",
+            axum::routing::delete(handlers::mgmt_response_cache_clear),
+        )
+        .route(
+            "/_ember/projects/:hash/response-cache/:id",
+            axum::routing::delete(handlers::mgmt_response_cache_delete),
+        )
+        .route(
+            "/_ember/projects/:hash/response-cache/:id/replay",
+            post(handlers::mgmt_response_cache_replay),
+        )
+        .route(
+            "/_ember/projects/:hash/prefix-warmth",
+            get(handlers::mgmt_prefix_warmth_list),
+        )
+        .route(
+            "/_ember/projects/:hash/prefix-warmth/summary",
+            get(handlers::mgmt_prefix_warmth_summary),
+        )
+        .route(
+            "/_ember/projects/:hash/prefix-warmth/:prefix_id",
+            get(handlers::mgmt_prefix_warmth_detail),
+        )
         .route("/_ember/agents", get(handlers::mgmt_agents_list))
         .route("/_ember/ttl", get(handlers::mgmt_ttl_list))
         .route("/_ember/keepalive", get(handlers::mgmt_keepalive_list))
