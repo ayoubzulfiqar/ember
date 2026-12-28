@@ -1,0 +1,12 @@
+[provider]
+name = "llamacpp"
+type = "openai-compatible"
+base_url = "http://127.0.0.1:8080/v1"
+api_key_env = ""
+requires_api_key = false
+
+[[detect.probes]]
+port = 8080
+path = "/health"
+timeout_ms = 1000
+expected_status = 200

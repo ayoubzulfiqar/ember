@@ -1,0 +1,9 @@
+[provider]
+name = "nvidia-nim"
+type = "openai-compatible"
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+api_key_env_alt = ["NGC_API_KEY"]
+
+[detect]
+env_vars = ["NVIDIA_API_KEY", "NGC_API_KEY"]

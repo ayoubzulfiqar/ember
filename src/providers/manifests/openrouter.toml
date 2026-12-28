@@ -1,0 +1,12 @@
+[provider]
+name = "openrouter"
+type = "openai-compatible"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[detect]
+env_vars = ["OPENROUTER_API_KEY"]
+
+[[provider.models]]
+id = "anthropic/claude-sonnet-4.5"
+pricing = { input = 3.0, cache_read = 0.30, cache_create = 3.75, output = 15.0 }

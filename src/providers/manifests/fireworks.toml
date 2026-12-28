@@ -1,0 +1,12 @@
+[provider]
+name = "fireworks"
+type = "openai-compatible"
+base_url = "https://api.fireworks.ai/inference/v1"
+api_key_env = "FIREWORKS_API_KEY"
+
+[detect]
+env_vars = ["FIREWORKS_API_KEY"]
+
+[[provider.models]]
+id = "accounts/fireworks/models/llama-v3p3-70b-instruct"
+pricing = { input = 0.90, cache_read = 0.0, cache_create = 0.0, output = 0.90 }

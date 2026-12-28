@@ -1,0 +1,8 @@
+[provider]
+name = "novita"
+type = "openai-compatible"
+base_url = "https://api.novita.ai/v3/openai"
+api_key_env = "NOVITA_API_KEY"
+
+[detect]
+env_vars = ["NOVITA_API_KEY"]

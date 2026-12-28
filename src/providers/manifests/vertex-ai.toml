@@ -1,0 +1,10 @@
+[provider]
+name = "vertex-ai"
+type = "gemini-compatible"
+base_url = "https://us-central1-aiplatform.googleapis.com"
+api_key_env = "GOOGLE_CLOUD_PROJECT"
+requires_config = true
+notes = "Requires GCP project ID and region-specific Vertex AI endpoint."
+
+[detect]
+env_vars = ["GOOGLE_CLOUD_PROJECT", "VERTEX_AI_PROJECT"]

@@ -1,0 +1,25 @@
+[provider]
+name = "anthropic"
+type = "anthropic-compatible"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[provider.headers]
+anthropic-version = "2023-06-01"
+
+[detect]
+env_vars = ["ANTHROPIC_API_KEY"]
+
+[[detect.configs]]
+tool = "claude-code"
+path = "~/.claude/settings.json"
+format = "json"
+extractor = "claude_env"
+
+[[provider.models]]
+id = "claude-sonnet-4-5"
+pricing = { input = 3.0, cache_read = 0.30, cache_create = 3.75, output = 15.0 }
+
+[[provider.models]]
+id = "claude-opus-4-5"
+pricing = { input = 15.0, cache_read = 1.50, cache_create = 18.75, output = 75.0 }

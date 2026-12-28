@@ -1,0 +1,13 @@
+[provider]
+name = "xai"
+type = "openai-compatible"
+base_url = "https://api.x.ai/v1"
+api_key_env = "XAI_API_KEY"
+api_key_env_alt = ["GROK_API_KEY"]
+
+[detect]
+env_vars = ["XAI_API_KEY", "GROK_API_KEY"]
+
+[[provider.models]]
+id = "grok-2"
+pricing = { input = 2.0, cache_read = 0.0, cache_create = 0.0, output = 10.0 }

@@ -1,0 +1,12 @@
+[provider]
+name = "sambanova"
+type = "openai-compatible"
+base_url = "https://api.sambanova.ai/v1"
+api_key_env = "SAMBANOVA_API_KEY"
+
+[detect]
+env_vars = ["SAMBANOVA_API_KEY"]
+
+[[provider.models]]
+id = "Meta-Llama-3.3-70B-Instruct"
+pricing = { input = 0.60, cache_read = 0.0, cache_create = 0.0, output = 1.20 }

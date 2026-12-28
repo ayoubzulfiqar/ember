@@ -1,5 +1,8 @@
 pub mod anthropic;
+pub mod detect;
+pub mod extractors;
 pub mod gemini;
+pub mod manifest;
 pub mod openai;
 pub mod usage;
 

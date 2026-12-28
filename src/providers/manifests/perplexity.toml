@@ -1,0 +1,13 @@
+[provider]
+name = "perplexity"
+type = "openai-compatible"
+base_url = "https://api.perplexity.ai"
+api_key_env = "PERPLEXITY_API_KEY"
+api_key_env_alt = ["PPLX_API_KEY"]
+
+[detect]
+env_vars = ["PERPLEXITY_API_KEY", "PPLX_API_KEY"]
+
+[[provider.models]]
+id = "sonar-pro"
+pricing = { input = 3.0, cache_read = 0.0, cache_create = 0.0, output = 15.0 }

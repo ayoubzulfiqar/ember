@@ -1,0 +1,12 @@
+[provider]
+name = "cerebras"
+type = "openai-compatible"
+base_url = "https://api.cerebras.ai/v1"
+api_key_env = "CEREBRAS_API_KEY"
+
+[detect]
+env_vars = ["CEREBRAS_API_KEY"]
+
+[[provider.models]]
+id = "llama-3.3-70b"
+pricing = { input = 0.85, cache_read = 0.0, cache_create = 0.0, output = 1.20 }

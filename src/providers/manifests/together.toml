@@ -1,0 +1,13 @@
+[provider]
+name = "together"
+type = "openai-compatible"
+base_url = "https://api.together.xyz/v1"
+api_key_env = "TOGETHER_API_KEY"
+api_key_env_alt = ["TOGETHERAI_API_KEY"]
+
+[detect]
+env_vars = ["TOGETHER_API_KEY", "TOGETHERAI_API_KEY"]
+
+[[provider.models]]
+id = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+pricing = { input = 0.88, cache_read = 0.0, cache_create = 0.0, output = 0.88 }

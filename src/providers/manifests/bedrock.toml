@@ -1,0 +1,13 @@
+[provider]
+name = "bedrock"
+type = "anthropic-compatible"
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
+api_key_env = "AWS_ACCESS_KEY_ID"
+requires_config = true
+notes = "Requires AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY and a region-specific base_url."
+
+[provider.headers]
+anthropic-version = "2023-06-01"
+
+[detect]
+env_vars = ["AWS_ACCESS_KEY_ID"]

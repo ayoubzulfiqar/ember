@@ -1,0 +1,12 @@
+[provider]
+name = "lmstudio"
+type = "openai-compatible"
+base_url = "http://127.0.0.1:1234/v1"
+api_key_env = ""
+requires_api_key = false
+
+[[detect.probes]]
+port = 1234
+path = "/v1/models"
+timeout_ms = 1000
+expected_status = 200

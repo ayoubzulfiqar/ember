@@ -1,0 +1,12 @@
+[provider]
+name = "mistral"
+type = "openai-compatible"
+base_url = "https://api.mistral.ai/v1"
+api_key_env = "MISTRAL_API_KEY"
+
+[detect]
+env_vars = ["MISTRAL_API_KEY"]
+
+[[provider.models]]
+id = "mistral-large-latest"
+pricing = { input = 2.0, cache_read = 0.0, cache_create = 0.0, output = 6.0 }

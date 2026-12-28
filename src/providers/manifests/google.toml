@@ -1,0 +1,17 @@
+[provider]
+name = "google"
+type = "gemini-compatible"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+api_key_env_alt = ["GOOGLE_API_KEY"]
+
+[detect]
+env_vars = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+
+[[provider.models]]
+id = "gemini-2.5-pro"
+pricing = { input = 1.25, cache_read = 0.3125, cache_create = 1.25, output = 10.0 }
+
+[[provider.models]]
+id = "gemini-2.5-flash"
+pricing = { input = 0.30, cache_read = 0.075, cache_create = 0.30, output = 2.50 }

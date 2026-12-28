@@ -1,0 +1,13 @@
+[provider]
+name = "cohere"
+type = "openai-compatible"
+base_url = "https://api.cohere.ai/compatibility/v1"
+api_key_env = "COHERE_API_KEY"
+api_key_env_alt = ["CO_API_KEY"]
+
+[detect]
+env_vars = ["COHERE_API_KEY", "CO_API_KEY"]
+
+[[provider.models]]
+id = "command-r-plus"
+pricing = { input = 2.5, cache_read = 0.0, cache_create = 0.0, output = 10.0 }
